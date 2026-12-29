@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import type { Os } from '../src/cfx.js';
-import { changedFiles, commit, convertedTxFiles, giveTo, InUse, lock, manifestOf, ownerOf, pendingJournal, rollback, setMoveRetries, sortFiles, stagingDir, swap } from '../src/swap.js';
+import { changedFiles, commit, convertedTxFiles, giveTo, InUse, lock, manifestOf, ownerOf, pendingJournal, readBackups, rollback, setMoveRetries, sortFiles, stagingDir, swap } from '../src/swap.js';
 import { readJson, readState, toolPath, writeJson, writeState, type Manifest, type Server } from '../src/server.js';
 import { buildFiles, linked, server, setup, tempDir, tree, updateTo, userData, write } from './helpers.js';
 
@@ -424,4 +424,94 @@ test('a journal of 1.0.x can still be undone', async (t) => {
   convert(s);
   assert.equal((await rollback(s)).restoredTxFiles.length, 1);
   assert.equal(fs.readFileSync(txFile(s, 'config.json'), 'utf8'), userData['txData/default/config.json']);
+});
+
+test('undoing a switch does not overwrite an earlier .from file either', async (t) => {
+  const s = setup(tempDir(t), 'linux');
+  fs.writeFileSync(txFile(s, 'config.json.from-200'), 'weeks of settings');
+  await swap(s, options);
+  convert(s);
+  await rollback(s);
+  assert.equal(fs.readFileSync(txFile(s, 'config.json.from-200'), 'utf8'), 'weeks of settings');
+  assert.match(fs.readFileSync(txFile(s, 'config.json.from-200-2'), 'utf8'), /"newer"/);
+});
+
+test('undoing a rollback keeps what the old build wrote in the meantime', async (t) => {
+  const s = await converted(tempDir(t), 'linux');
+  await goBackTo(s, 200, 100, { restore: txCopy(s) });
+  fs.writeFileSync(txFile(s, 'config.json'), '{"version":2,"name":"days later"}');
+  const { keptTxFiles } = await rollback(s);
+  assert.match(fs.readFileSync(txFile(s, 'config.json'), 'utf8'), /"newer"/);
+  assert.deepEqual(keptTxFiles, [txFile(s, 'config.json.from-100')]);
+  assert.match(fs.readFileSync(keptTxFiles[0]!, 'utf8'), /days later/);
+});
+
+test('a player database without a config next to it is kept as well', async (t) => {
+  const s = await converted(tempDir(t), 'linux');
+  fs.writeFileSync(txFile(s, 'data/playersDB.json'), '{"version":6,"players":["a","b"]}');
+  fs.rmSync(txFile(s, 'config.json'));
+  await goBackTo(s, 200, 100, { restore: txCopy(s) });
+  commit(s);
+  assert.match(fs.readFileSync(txFile(s, 'data/playersDB.json'), 'utf8'), /"version":5/);
+  assert.match(fs.readFileSync(txFile(s, 'data/playersDB.json.from-200'), 'utf8'), /"b"/);
+});
+
+/** Runs commit() and stops it like a power cut, right before the file or folder is removed. */
+function crashBeforeRemoving(t: TestContext, name: string, run: () => void) {
+  const real = fs.rmSync;
+  const mocked = t.mock.method(fs, 'rmSync', (file: fs.PathLike, opts?: fs.RmOptions) => {
+    if (path.basename(String(file)) === name) throw new Crash();
+    real(file, opts);
+  });
+  assert.throws(run, Crash);
+  mocked.mock.restore();
+}
+
+test('a crash in commit never costs the only copy of a build', async (t) => {
+  const root = tempDir(t);
+  const s = setup(root, 'linux');
+  writeState(s, { version: 1, game: 'redm', build: 100, files: shippedBy('linux', s) });
+  await updateTo(s, 100, 200);
+  await goBackTo(s, 200, 100, { files: manifestOf(path.join(root, 'artifacts.backup-100')) });
+  crashBeforeRemoving(t, 'journal.json', () => commit(s));
+  assert.ok(fs.existsSync(path.join(root, 'artifacts.backup-100/run.sh')));
+  await rollback(s);
+  assert.match(tree(root)['artifacts/run.sh']!, /200/);
+  assert.match(tree(root)['artifacts.backup-100/run.sh']!, /100/);
+  assert.deepEqual(readBackups(s).map((b) => b.dir), ['artifacts.backup-100']);
+});
+
+test('old backups are still deleted if the first try was interrupted', async (t) => {
+  const root = tempDir(t);
+  const s = setup(root, 'linux');
+  writeState(s, { version: 1, game: 'redm', build: 100, files: shippedBy('linux', s) });
+  await updateTo(s, 100, 200);
+  write(stagingDir(s), buildFiles('linux', 300));
+  await swap(s, { game: 'redm', from: 200, to: 300, before: readState(s)!.files });
+  // commit() copes with folders it cannot delete, so this one does not throw.
+  const real = fs.rmSync;
+  const mocked = t.mock.method(fs, 'rmSync', (file: fs.PathLike, opts?: fs.RmOptions) => {
+    if (path.basename(String(file)) === 'artifacts.backup-100') throw new Error('in use');
+    real(file, opts);
+  });
+  commit(s);
+  mocked.mock.restore();
+  await updateTo(s, 300, 400);
+  assert.ok(!fs.existsSync(path.join(root, 'artifacts.backup-100')));
+});
+
+test('with a link, a data path inside the real folder moves along', async (t) => {
+  const root = tempDir(t);
+  const s = linked(root, 'linux');
+  await swap(s, linkOptions);
+  commit(s);
+  convert(s);
+  const direct = { ...s, txData: path.join(fs.realpathSync(root), '38790', 'txData') };
+  await goBackTo(direct, 38790, 38435, { reuse: path.join(root, '38435'), files: null, restore: txCopy(direct) });
+  assert.equal(fs.readFileSync(txFile(s, 'config.json'), 'utf8'), userData['txData/default/config.json']);
+  assert.ok(!fs.existsSync(path.join(root, '38790/txData')));
+  const { kept } = await rollback(direct);
+  assert.equal(kept, undefined);
+  assert.match(fs.readFileSync(txFile(s, 'config.json'), 'utf8'), /"newer"/);
+  assert.equal(tree(root)['38790/txData/admins.json'], '["me"]');
 });

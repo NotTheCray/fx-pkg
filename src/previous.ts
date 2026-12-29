@@ -3,7 +3,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { isBackupName, isLink, readBuild, readState, toolPath, txDataPath, type Manifest, type Server } from './server.js';
 import {
-  convertedTxFiles, giveTo, list, manifestOf, ownerOf, readBackups, stagingDir, topLevel, TX_FOLDER, type TxCopy,
+  convertedTxFiles, exists, GENERATED, giveTo, list, manifestOf, ownerOf, readBackups, stagingDir, topLevel, TX_FOLDER, type TxCopy,
 } from './swap.js';
 
 /** The build from before the last update. */
@@ -28,6 +28,9 @@ export function previousBuild(server: Server): Previous | null {
   const dir = path.join(server.root, newest.dir);
   const build = readBuild(dir, server.os);
   if (!build || fs.realpathSync(dir) === fs.realpathSync(server.artifacts)) return null;
+  // Without its list of files, at least the parts that every build has must be there.
+  const needed = newest.files ? Object.keys(newest.files) : [server.os === 'windows' ? 'citizen' : 'run.sh'];
+  if (needed.some((name) => !GENERATED.test(name) && !exists(path.join(dir, name)))) return null;
 
   const copy = toolPath(server, newest.tx ?? TX_FOLDER);
   const hasTxCopy = list(copy).length > 0;

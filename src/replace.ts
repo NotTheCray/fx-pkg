@@ -146,6 +146,10 @@ function tellAboutBackup(server: Server, journal: Journal, before: Manifest | nu
   p.log.warn(`You had changed files that belong to the build: ${some}\n${journal.kind === 'rollback' ? `Build ${journal.to}` : 'The new build'} has its own. Yours are in ${backup}`);
 }
 
+const tellAboutTxFiles = (kept: string[], build: number) => {
+  if (kept.length) p.log.info(`What txAdmin saved while build ${build} was in place is in\n${kept.join('\n')}`);
+};
+
 async function goBack(run: Run) {
   const { server, kind, wasRunning } = run;
   const from = run.from ?? 'before';
@@ -155,9 +159,10 @@ async function goBack(run: Run) {
   await stopOrAsk(server, run.pid);
   keepLog(server);
   const setBack = !!pendingJournal(server)?.restored?.length;
-  const { kept, restoredTxFiles } = await task(`${kind === 'update' ? 'Going back' : 'Returning'} to build ${from}`, () => rollback(server), `Build ${from} restored`);
+  const { kept, restoredTxFiles, keptTxFiles } = await task(`${kind === 'update' ? 'Going back' : 'Returning'} to build ${from}`, () => rollback(server), `Build ${from} restored`);
   if (setBack) p.log.info('Your current txAdmin data is back as well.');
   else if (restoredTxFiles.length) p.log.info('txAdmin had converted its data for the new build, so that was restored as well.');
+  tellAboutTxFiles(keptTxFiles, run.to);
   if (kept) p.log.warn(`Some files exist twice, so the new ones were kept in\n${kept}`);
   if (!wasRunning) {
     p.outro(`${yellow(`${failed(kind)}.`)} Build ${from} is back in place.`);
@@ -295,6 +300,9 @@ export async function recover(server: Server): Promise<typeof BACK | void> {
   const complete = inPlace
     && (journal.kind ? !!journal.done : journal.own.every((n) => !fs.existsSync(path.join(root, journal.backup, n))));
   p.log.warn(isRollback ? `Going back to build ${journal.to} was interrupted.` : `The update to build ${journal.to} was interrupted.`);
+  if (journal.restored?.length) {
+    p.log.info(`If you return to build ${from}, its txAdmin data comes back too. Bans, warnings and settings since then\nare then missing, but fx-pkg keeps a copy of them.`);
+  }
   const pick = await ask<string>(p.select, {
     message: 'What do you want to do?',
     options: [
@@ -314,8 +322,9 @@ export async function recover(server: Server): Promise<typeof BACK | void> {
       return;
     }
     await stopOrAsk(server, readState(server)?.pid);
-    const { kept } = await task('Going back', () => rollback(server), `Build ${from} restored`);
+    const { kept, keptTxFiles } = await task('Going back', () => rollback(server), `Build ${from} restored`);
     if (kept) p.log.warn(`Some files exist twice, so the new ones were kept in\n${kept}`);
+    tellAboutTxFiles(keptTxFiles, journal.to);
     rememberServer(server.artifacts);
     p.outro(`${green('Done.')} You can start your server again.`);
   });

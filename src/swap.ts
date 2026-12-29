@@ -4,7 +4,7 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Game } from './cfx.js';
 import {
-  isBackupName, isBuildName, isLink, readJson, readState, toolPath, txDataPath, txProfiles, writeJson, writeState, type Manifest, type Server,
+  isBackupName, isBuildName, isLink, readJson, readState, toolPath, txDataPath, writeJson, writeState, type Manifest, type Server,
 } from './server.js';
 
 export type Kind = 'update' | 'rollback';
@@ -29,6 +29,8 @@ export interface Journal {
   savedIn?: string;
   /** txAdmin files that were set back to an older copy, because the build needs them like that. */
   restored?: string[];
+  /** Where those older copies are, as a folder name like savedIn. */
+  restoredFrom?: string;
   /** Set once everything is in place. */
   done?: true;
   /** Set when the artifacts folder is a link to a folder per build. Then only the link changes. */
@@ -80,7 +82,7 @@ export const setMoveRetries = (n: number) => { moveRetries = n; };
 
 // ---- what belongs to whom ------------------------------------------------------
 /** A running server writes these into its own build. */
-const GENERATED = /(^|\/)(server-monitor-token\.key|server-tls\.(crt|key)|(cache|crashes)\/.*)$/;
+export const GENERATED = /(^|\/)(server-monitor-token\.key|server-tls\.(crt|key)|(cache|crashes)\/.*)$/;
 
 export function manifestOf(dir: string): Manifest {
   const files: Manifest = {};
@@ -148,15 +150,15 @@ export async function swap(server: Server, opts: SwapOptions): Promise<Journal> 
   const shipped = list(opts.reuse ?? staging);
   const link = isLink(server.artifacts) ? newLink(server, opts.to, opts.reuse) : undefined;
   const base = `${path.basename(server.artifacts)}.backup-${opts.from ?? 'unknown'}`;
-  let backup = base;
-  for (let n = 2; exists(path.join(root, backup)); n++) backup = `${base}-${n}`;
+  const backup = path.basename(freeName(path.join(root, base)));
 
-  const inside = path.relative(root, txDataPath(server));
+  const txData = txDataThroughLink(server);
+  const inside = path.relative(root, txData);
   const journal: Journal = {
     kind: opts.kind ?? 'update', game: opts.game, backup, link, from: opts.from, to: opts.to, shipped,
     files: opts.files === undefined ? manifestOf(opts.reuse ?? staging) : opts.files,
     saved: [], savedIn: `${TX_FOLDER}-${Date.now()}`,
-    txData: inside.startsWith('..') ? txDataPath(server) : inside,
+    txData: inside.startsWith('..') ? txData : inside,
     own: sortFiles(list(server.artifacts), topLevel(opts.before ?? {}), shipped).own,
   };
   writeJson(journalFile(server), journal);
@@ -182,11 +184,14 @@ export async function swap(server: Server, opts: SwapOptions): Promise<Journal> 
     await move(path.join(root, backup, name), path.join(server.artifacts, name));
     step(`moved ${name}`);
   }
-  if (opts.restore?.names.length) {
-    journal.restored = opts.restore.names;
+  // Nothing is replaced that was not saved before.
+  const restore = opts.restore?.names.filter((name) => journal.saved.includes(name)) ?? [];
+  if (restore.length) {
+    journal.restored = restore;
+    journal.restoredFrom = path.basename(opts.restore!.dir);
     writeJson(journalFile(server), journal);
-    for (const name of journal.restored) {
-      replaceFile(path.join(opts.restore.dir, name), path.join(path.resolve(root, journal.txData), name));
+    for (const name of restore) {
+      replaceFile(path.join(opts.restore!.dir, name), path.join(path.resolve(root, journal.txData), name));
       step(`restored ${name}`);
     }
   }
@@ -203,8 +208,22 @@ function replaceFile(from: string, to: string) {
   fs.renameSync(`${to}.tmp`, to);
 }
 
+/** The first of file, file-2, file-3 and so on that is still free. */
+function freeName(file: string) {
+  let free = file;
+  for (let n = 2; exists(free); n++) free = `${file}-${n}`;
+  return free;
+}
+
+const sameContent = (a: string, b: string) => fs.readFileSync(a).equals(fs.readFileSync(b));
+
+/** Only the link, never what it points to. rmSync cannot do that in Bun on Windows. */
+function removeLink(file: string) {
+  if (exists(file)) fs.unlinkSync(file);
+}
+
 /** Like existsSync, but a link counts even when its target is gone. */
-const exists = (file: string) => {
+export const exists = (file: string) => {
   try {
     fs.lstatSync(file);
     return true;
@@ -229,13 +248,22 @@ function makeLink(target: string, file: string) {
   else fs.symlinkSync(target, file);
 }
 
+/** A path that names the real folder of a build would still point there after the link has changed. */
+function txDataThroughLink(server: Server) {
+  const txData = txDataPath(server);
+  if (!isLink(server.artifacts) || !fs.existsSync(txData)) return txData;
+  const inside = path.relative(fs.realpathSync(server.artifacts), fs.realpathSync(txData));
+  return inside.startsWith('..') || path.isAbsolute(inside) ? txData : path.join(server.artifacts, inside);
+}
+
 /** A newer txAdmin may convert these files, and then an older one refuses to start. */
 function saveTxFiles(server: Server, target: string): string[] {
-  return txProfiles(server).flatMap((profile) =>
+  const txData = txDataPath(server);
+  return list(txData).flatMap((profile) =>
     TX_FILES.flatMap((file) => {
-      const from = path.join(profile, file);
+      const name = path.join(profile, file);
+      const from = path.join(txData, name);
       if (!fs.existsSync(from)) return [];
-      const name = path.join(path.basename(profile), file);
       fs.mkdirSync(path.dirname(path.join(target, name)), { recursive: true });
       fs.copyFileSync(from, path.join(target, name));
       return [name];
@@ -259,6 +287,8 @@ export interface RollbackResult {
   kept?: string;
   /** txAdmin files that are back to how they were before. */
   restoredTxFiles: string[];
+  /** Where txAdmin files are that were written after a rollback which is now undone. */
+  keptTxFiles: string[];
 }
 
 /** Brings the old build back. Works from any point an update can stop at, and can be repeated. */
@@ -280,7 +310,7 @@ export async function rollback(server: Server, opts: { onStep?: (step: string) =
         await move(path.join(built, name), path.join(backup, name));
         step(`moved back ${name}`);
       }
-      if (journal.link) fs.rmSync(artifacts, { force: true }); // only the link
+      if (journal.link) removeLink(artifacts);
       if (journal.link?.reused) {
         // This folder was there before, so it stays.
         if (list(built).some((n) => !shipped.has(n))) kept = built;
@@ -298,25 +328,36 @@ export async function rollback(server: Server, opts: { onStep?: (step: string) =
   }
 
   const restoredTxFiles: string[] = [];
+  const keptTxFiles: string[] = [];
   for (const name of journal.saved) {
     const current = path.join(path.resolve(root, journal.txData), name);
     const saved = toolPath(server, journal.savedIn ?? TX_FOLDER, name);
     if (!fs.existsSync(saved)) continue;
-    if (!journal.restored?.includes(name)) {
+    if (journal.restored?.includes(name)) {
+      // The older build may have run for days since then, and written new bans for example.
+      const older = toolPath(server, journal.restoredFrom!, name);
+      if (fs.existsSync(current) && !sameContent(current, saved) && !(fs.existsSync(older) && sameContent(current, older))) {
+        const kept = freeName(`${current}.from-${journal.to}`);
+        replaceFile(current, kept);
+        keptTxFiles.push(kept);
+      }
+    } else {
       if (versionOf(current) <= versionOf(saved)) continue;
-      // The converted one stays for safety.
-      const converted = `${current}.from-${journal.to}`;
-      fs.copyFileSync(current, converted);
-      sameOwner(current, converted);
+      replaceFile(current, freeName(`${current}.from-${journal.to}`)); // stays for safety
     }
     replaceFile(saved, current);
     restoredTxFiles.push(name);
   }
   step('txAdmin files checked');
+  // An interrupted commit() may have listed the backup already.
+  const backups = readBackups(server);
+  if (journal.savedIn && backups.some((b) => b.tx === journal.savedIn)) {
+    writeJson(toolPath(server, 'backups.json'), backups.filter((b) => b.tx !== journal.savedIn));
+  }
   finish(server);
   if (journal.savedIn) fs.rmSync(toolPath(server, journal.savedIn), { recursive: true, force: true, maxRetries: 5 });
   adopt(server);
-  return { kept, restoredTxFiles };
+  return { kept, restoredTxFiles, keptTxFiles };
 }
 
 const versionOf = (file: string) => {
@@ -353,7 +394,13 @@ export function commit(server: Server, started: { pid?: number } = {}): string[]
     known = [...known.filter((b) => b !== listed), { dir: oldDir, files, tx: journal.savedIn }];
     writeJson(file, known);
   }
+  writeState(server, {
+    version: 1, game: journal.game, build: journal.to, files: journal.files, service: before?.service, pid: started.pid,
+  });
+  for (const name of journal.restored ?? []) keepNewer(server, journal, name);
+  finish(server);
 
+  // Only now, because until here the journal could still undo everything, and that needs the old builds.
   const keep: KnownBackup[] = [];
   const keptForUser: string[] = [];
   for (const old of known) {
@@ -374,18 +421,12 @@ export function commit(server: Server, started: { pid?: number } = {}): string[]
     }
     keep.push(old);
   }
-  writeState(server, {
-    version: 1, game: journal.game, build: journal.to, files: journal.files, service: before?.service, pid: started.pid,
-  });
   writeJson(file, keep);
-  for (const name of journal.restored ?? []) keepNewer(server, journal, name);
-  finish(server);
   const tx = known.at(-1)!.tx ?? TX_FOLDER;
   for (const name of list(toolPath(server)).filter((n) => n.startsWith(TX_FOLDER) && n !== tx)) {
     fs.rmSync(toolPath(server, name), { recursive: true, force: true, maxRetries: 5 });
   }
-  // Last, because the journal needs it to undo the update.
-  if (journal.link) fs.rmSync(path.join(root, journal.backup), { force: true });
+  if (journal.link) removeLink(path.join(root, journal.backup));
   adopt(server);
   return keptForUser;
 }
@@ -394,11 +435,7 @@ export function commit(server: Server, started: { pid?: number } = {}): string[]
 function keepNewer(server: Server, journal: Journal, name: string) {
   const current = path.join(path.resolve(server.root, journal.txData), name);
   const saved = toolPath(server, journal.savedIn!, name);
-  if (!fs.existsSync(saved)) return;
-  const base = `${current}.from-${journal.from ?? 'unknown'}`;
-  let newer = base;
-  for (let n = 2; exists(newer); n++) newer = `${base}-${n}`;
-  replaceFile(saved, newer);
+  if (fs.existsSync(saved)) replaceFile(saved, freeName(`${current}.from-${journal.from ?? 'unknown'}`));
 }
 
 function finish(server: Server) {

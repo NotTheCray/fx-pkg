@@ -96,6 +96,21 @@ test('a damaged backup is no previous build', async (t) => {
   assert.equal(previousBuild(s), null);
 });
 
+test('a backup with missing files is no previous build', async (t) => {
+  for (const [os, name] of [['windows', 'citizen'], ['linux', 'run.sh']] as const) {
+    for (const known of [true, false]) {
+      const root = tempDir(t);
+      const s = setup(root, os);
+      const files = Object.fromEntries(Object.entries(manifestOf(s.artifacts)).filter(([n]) => n in buildFiles(os, 1)));
+      if (known) writeState(s, { version: 1, game: 'redm', build: 100, files });
+      await updateTo(s, 100, 200);
+      assert.equal(previousBuild(s)!.build, 100);
+      fs.rmSync(path.join(root, 'artifacts.backup-100', name), { recursive: true });
+      assert.equal(previousBuild(s), null, `${os}, known: ${known}`);
+    }
+  }
+});
+
 test('txData in the backup does not replace the current one', async (t) => {
   for (const known of [true, false]) {
     const root = tempDir(t);
