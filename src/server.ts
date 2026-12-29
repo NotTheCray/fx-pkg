@@ -38,21 +38,53 @@ export const isArtifacts = (dir: string, os: Os) => fs.existsSync(binary(dir, os
 export const toolPath = (server: Server, ...rest: string[]) =>
   path.join(server.root, TOOL_DIR, path.basename(server.artifacts), ...rest);
 export const TOOL_DIR = '.fx-pkg';
+/** A folder named after its build, as in artifacts/38435. */
+export const isBuildName = (name: string) => /^\d{4,6}(-\d+)?$/.test(name);
 export const isBackupName = (name: string) => /\.backup-(\d+|unknown)(-\d+)?$/.test(name);
 
-/** Accepts a server folder or an artifacts folder. Finds more than one if they sit side by side. */
+export const isLink = (file: string) => {
+  try {
+    return fs.lstatSync(file).isSymbolicLink(); // also true for Windows junctions
+  } catch {
+    return false;
+  }
+};
+
+const realPath = (file: string) => {
+  try {
+    return fs.realpathSync.native(file);
+  } catch {
+    return file;
+  }
+};
+
+/**
+ * Accepts a server folder or an artifacts folder. Finds more than one if they sit side by side.
+ *
+ * Some people keep every build in its own folder and let a link like "current" point at the active
+ * one. Then the link is the server, and the builds next to it are not servers of their own.
+ */
 export function serversIn(input: string, os: Os): Server[] {
   const dir = expandPath(input);
-  if (isArtifacts(dir, os)) return [{ root: path.dirname(dir), artifacts: dir, os }];
+  if (isArtifacts(dir, os)) {
+    const root = path.dirname(dir);
+    const link = isLink(dir) ? undefined : serversIn(root, os).find((s) => isLink(s.artifacts) && realPath(s.artifacts) === realPath(dir));
+    return [link ?? { root, artifacts: dir, os }];
+  }
   let names: string[];
   try {
     names = fs.readdirSync(dir);
   } catch {
     return [];
   }
-  return names
-    .filter((n) => n !== TOOL_DIR && !isBackupName(n) && isArtifacts(path.join(dir, n), os))
-    .map((n) => ({ root: dir, artifacts: path.join(dir, n), os }));
+  const found = names.filter((n) => n !== TOOL_DIR && !isBackupName(n) && isArtifacts(path.join(dir, n), os));
+  const links = found.filter((n) => isLink(path.join(dir, n)));
+  const linked = new Set(links.map((n) => realPath(path.join(dir, n))));
+  const servers = found.filter(
+    (n) => links.includes(n) || (!linked.has(realPath(path.join(dir, n))) && !(links.length && isBuildName(n))));
+  // The builds can also sit one level deeper, as in server/artifacts/38435.
+  if (!servers.length && names.includes('artifacts')) return serversIn(path.join(dir, 'artifacts'), os);
+  return servers.map((n) => ({ root: dir, artifacts: path.join(dir, n), os }));
 }
 
 export function findServer(input: string, os: Os): Server | null {
@@ -127,7 +159,8 @@ export function startScripts(server: Server): string[] {
   let outer = inside(server.root);
   // With several servers side by side, a script only counts if it names this one.
   if (serversIn(server.root, server.os).length > 1) {
-    outer = outer.filter((f) => readText(f).includes(path.basename(server.artifacts)));
+    const own = [server.artifacts, realPath(server.artifacts)].map((d) => path.basename(d));
+    outer = outer.filter((f) => own.some((name) => readText(f).includes(name)));
   }
   return [...outer, ...inside(server.artifacts)];
 }

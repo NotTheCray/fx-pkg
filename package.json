@@ -1,20 +1,44 @@
 {
   "name": "fx-pkg",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Install and update FiveM and RedM servers with one command, on Windows and Linux.",
-  "keywords": ["fivem", "redm", "fxserver", "txadmin", "cfx", "artifacts", "installer", "updater", "cli"],
+  "keywords": [
+    "fivem",
+    "redm",
+    "fxserver",
+    "txadmin",
+    "cfx",
+    "artifacts",
+    "installer",
+    "updater",
+    "cli"
+  ],
   "license": "MIT",
   "author": "NotTheCray",
-  "repository": { "type": "git", "url": "git+https://github.com/NotTheCray/fx-pkg.git" },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/NotTheCray/fx-pkg.git"
+  },
   "type": "module",
-  "bin": { "fx-pkg": "dist/cli.js" },
-  "files": ["dist"],
-  "engines": { "node": ">=20.12" },
+  "bin": {
+    "fx-pkg": "dist/cli.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=20.12"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "test": "tsc && cd build && node --test",
     "prepack": "npm run build"
   },
-  "dependencies": { "@clack/prompts": "^1.9.1" },
-  "devDependencies": { "@types/node": "^20.19.0", "typescript": "^7.1.2" }
+  "dependencies": {
+    "@clack/prompts": "^1.9.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.0",
+    "typescript": "^7.1.2"
+  }
 }

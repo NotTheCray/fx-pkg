@@ -6,6 +6,7 @@ import type { Game, Os } from './cfx.js';
 import { allServerProcesses, belongingTo, isAlive, outermost, runPowerShell, type Found, type Proc } from './processes.js';
 import { startScripts, toolPath, type Server, type State } from './server.js';
 import { serviceCommand } from './service.js';
+import { ownerOf } from './swap.js';
 
 // ---- start script --------------------------------------------------------------
 export const startScriptName = (os: Os) => (os === 'windows' ? 'start.cmd' : 'start.sh');
@@ -195,7 +196,12 @@ export async function startServer(server: Server, method: StartMethod): Promise<
   fs.mkdirSync(toolPath(server), { recursive: true });
   const log = fs.openSync(logFile(server), 'w');
   // Through bash, because scripts that people start with "bash start.sh" may not be executable.
-  const child = spawn('bash', [method.file], { cwd: path.dirname(method.file), detached: true, stdio: ['ignore', log, log] });
+  // Never as root when the server belongs to somebody else.
+  const owner = ownerOf(server);
+  const child = spawn('bash', [method.file], {
+    cwd: path.dirname(method.file), detached: true, stdio: ['ignore', log, log],
+    ...(owner && { ...owner, env: { ...process.env, HOME: server.root } }),
+  });
   await new Promise<void>((resolve, reject) => child.once('error', reject).once('spawn', resolve));
   child.unref();
   fs.closeSync(log);

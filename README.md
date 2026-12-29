@@ -8,7 +8,7 @@ Install and update FiveM and RedM servers with one command, on Windows and Linux
 npx fx-pkg
 ```
 
-You need [Node.js](https://nodejs.org) 20.12 or newer. On Linux you also need `tar` with xz support (`xz-utils`).
+You need [Node.js](https://nodejs.org) 20.12 or newer, or [Bun](https://bun.sh) with `bunx fx-pkg`. On Linux you also need `tar` with xz support (`xz-utils`).
 
 ## Install a server
 
@@ -50,6 +50,8 @@ If it runs in screen, tmux, pm2, a container or as a Windows service, or if seve
 
 ## Good to know
 
+- If you keep every build in its own folder with a link like `current` to the active one, fx-pkg puts the new build next to the others and only changes the link.
+- You can run it as root for a server that belongs to another user. The new files then belong to that user too.
 - FiveM and RedM use the same server files. The game is set in the txAdmin setup and in `server.cfg`.
 - FiveM for GTAV Enhanced uses different server files and is not supported yet.
 - On Linux the server folder cannot have spaces in its path, because the start script from Cfx.re does not work with them.

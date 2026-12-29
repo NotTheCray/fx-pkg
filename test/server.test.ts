@@ -28,6 +28,19 @@ test('finds the artifacts folder under any name, but not backups', (t) => {
   assert.equal(findServer(path.join(root, 'nope'), here), null);
 });
 
+test('a link to the active build is one server, however you get there', (t) => {
+  const root = tempDir(t);
+  const builds = path.join(root, 'artifacts');
+  for (const n of ['30000', '38435']) write(path.join(builds, n), buildFiles(here, Number(n)));
+  fs.symlinkSync(path.join(builds, '38435'), path.join(builds, 'current'), 'junction');
+  const expected = server(builds, here, 'current');
+  for (const input of [root, builds, path.join(builds, 'current'), path.join(builds, '38435')]) {
+    assert.deepEqual(findServer(input, here), expected, input);
+  }
+  assert.equal(readBuild(expected.artifacts, here), 38435);
+  assert.deepEqual(findServer(path.join(builds, '30000'), here), server(builds, here, '30000'));
+});
+
 test('reads UTF-16 build numbers', (t) => {
   const root = tempDir(t);
   write(root, { 'FXServer.exe': [...'v1.0.0.38435x'].join('\0') });

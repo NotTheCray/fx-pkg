@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import type { Os } from '../src/cfx.js';
-import { changedFiles, commit, InUse, lock, manifestOf, pendingJournal, rollback, setMoveRetries, sortFiles, stagingDir, swap } from '../src/swap.js';
+import { changedFiles, commit, giveTo, InUse, lock, manifestOf, ownerOf, pendingJournal, rollback, setMoveRetries, sortFiles, stagingDir, swap } from '../src/swap.js';
 import { readState, toolPath, writeState, type Manifest, type Server } from '../src/server.js';
 import { buildFiles, server, tempDir, tree, write } from './helpers.js';
 
@@ -233,4 +233,78 @@ test('only one run works on a server, and an old lock does not block it', (t) =>
   lock(s)();
   write(toolPath(s), { lock: '' });
   lock(s)();
+});
+
+/** Builds in folders of their own, and a link that points at the active one. */
+function linked(root: string, os: Os, relative = false) {
+  const files = { ...buildFiles(os, 100), ...userData };
+  write(path.join(root, '38435'), files);
+  const target = relative && process.platform !== 'win32' ? '38435' : path.join(root, '38435');
+  fs.symlinkSync(target, path.join(root, 'current'), 'junction');
+  const s = server(root, os, 'current');
+  write(stagingDir(s), buildFiles(os, 200, { 'new.json': 'new' }));
+  return s;
+}
+const linkOptions = { game: 'redm', from: 38435, to: 38790, before: null } as const;
+
+for (const relative of [false, true]) {
+  test(`a ${relative ? 'relative' : 'full'} link moves to a new folder and back`, async (t) => {
+    const root = tempDir(t);
+    const s = linked(root, 'linux', relative);
+    const before = tree(root);
+    const target = fs.readlinkSync(s.artifacts);
+    await swap(s, linkOptions);
+    assert.equal(fs.realpathSync(s.artifacts), fs.realpathSync(path.join(root, '38790')));
+    assert.equal(path.isAbsolute(fs.readlinkSync(s.artifacts)), path.isAbsolute(target));
+    assert.equal(tree(root)['38790/txData/admins.json'], '["me"]');
+    await rollback(s);
+    assert.deepEqual(tree(root), before);
+    assert.equal(fs.readlinkSync(s.artifacts), target);
+    assert.deepEqual(fs.readdirSync(root).sort(), ['.fx-pkg', '38435', 'current']);
+  });
+}
+
+test('with a link, a crash after any step can be undone completely', async (t) => {
+  const names: string[] = [];
+  await swap(linked(tempDir(t), 'linux'), { ...linkOptions, onStep: (n) => names.push(n) });
+  assert.ok(names.length >= 7);
+  for (const crashAt of names) {
+    const root = tempDir(t);
+    const s = linked(root, 'linux');
+    const before = tree(root);
+    await assert.rejects(swap(s, { ...linkOptions, onStep: (n) => { if (n === crashAt) throw new Crash(); } }), Crash);
+    await rollback(s);
+    assert.deepEqual(tree(root), before, `crashed after "${crashAt}"`);
+    assert.deepEqual(fs.readdirSync(root).sort(), ['.fx-pkg', '38435', 'current'], `crashed after "${crashAt}"`);
+  }
+});
+
+test('with a link, only builds that fx-pkg installed are cleaned up', async (t) => {
+  const root = tempDir(t);
+  const s = linked(root, 'linux');
+  write(path.join(root, '30000'), buildFiles('linux', 1)); // an old one the user kept
+  await updateTo(s, 38435, 38790);
+  assert.deepEqual(fs.readdirSync(root).sort(), ['.fx-pkg', '30000', '38435', '38790', 'current']);
+  await updateTo(s, 38790, 38800);
+  assert.deepEqual(await updateTo(s, 38800, 38900), ['38435']);
+  assert.deepEqual(fs.readdirSync(root).sort(), ['.fx-pkg', '30000', '38435', '38800', '38900', 'current']);
+  assert.equal(tree(root)['38900/myserver-data/server.cfg'], 'sv_hostname mine');
+});
+
+test('as root, everything ends up with the owner of the server', { skip: process.getuid?.() !== 0 }, async (t) => {
+  const root = tempDir(t);
+  const s = linked(root, 'linux');
+  const owner = { uid: 1000, gid: 1000 };
+  giveTo(owner, path.join(root, '38435'));
+  giveTo(ownerOf(s), stagingDir(s));
+  await swap(s, linkOptions);
+  write(path.join(s.artifacts, 'txData/default'), { 'config.json': '{"version":3}' });
+  fs.chownSync(path.join(s.artifacts, 'txData/default/config.json'), 1000, 1000);
+  await rollback(s);
+  write(stagingDir(s), buildFiles('linux', 200));
+  giveTo(ownerOf(s), stagingDir(s));
+  await updateTo(s, 38435, 38790);
+  for (const entry of fs.readdirSync(root, { recursive: true }) as string[]) {
+    assert.equal(fs.lstatSync(path.join(root, entry)).uid, 1000, entry);
+  }
 });
