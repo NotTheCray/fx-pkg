@@ -4,7 +4,7 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Game } from './cfx.js';
 import {
-  isBackupName, readJson, readState, toolPath, txDataPath, txProfiles, writeJson, writeState, type Manifest, type Server,
+  isBackupName, isBuildName, isLink, readJson, readState, toolPath, txDataPath, txProfiles, writeJson, writeState, type Manifest, type Server,
 } from './server.js';
 
 /** Written before anything moves, so an interrupted update can always be undone. */
@@ -21,6 +21,8 @@ export interface Journal {
   files: Manifest;
   /** Saved txAdmin files, relative to the txAdmin data folder. */
   saved: string[];
+  /** Set when the artifacts folder is a link to a folder per build. Then only the link changes. */
+  link?: { old: string; new: string };
   /** Relative to root when it lies inside, because it can move together with the artifacts. */
   txData: string;
 }
@@ -115,13 +117,14 @@ export async function swap(
   const step = opts.onStep ?? (() => {});
   const staging = stagingDir(server);
   const shipped = list(staging);
+  const link = isLink(server.artifacts) ? newLink(server, opts.to) : undefined;
   const base = `${path.basename(server.artifacts)}.backup-${opts.from ?? 'unknown'}`;
   let backup = base;
-  for (let n = 2; fs.existsSync(path.join(root, backup)); n++) backup = `${base}-${n}`;
+  for (let n = 2; exists(path.join(root, backup)); n++) backup = `${base}-${n}`;
 
   const inside = path.relative(root, txDataPath(server));
   const journal: Journal = {
-    game: opts.game, backup, from: opts.from, to: opts.to, shipped, files: manifestOf(staging), saved: [],
+    game: opts.game, backup, link, from: opts.from, to: opts.to, shipped, files: manifestOf(staging), saved: [],
     txData: inside.startsWith('..') ? txDataPath(server) : inside,
     own: sortFiles(list(server.artifacts), topLevel(opts.before ?? {}), shipped).own,
   };
@@ -134,13 +137,44 @@ export async function swap(
 
   await move(server.artifacts, path.join(root, backup));
   step('old build moved');
-  await move(staging, server.artifacts);
+  if (link) {
+    await move(staging, path.resolve(root, link.new));
+    step('new build moved next to the old one');
+    makeLink(link.new, server.artifacts);
+  } else {
+    await move(staging, server.artifacts);
+  }
   step('new build moved');
   for (const name of journal.own) {
     await move(path.join(root, backup, name), path.join(server.artifacts, name));
     step(`moved ${name}`);
   }
   return journal;
+}
+
+/** Like existsSync, but a link counts even when its target is gone. */
+const exists = (file: string) => {
+  try {
+    fs.lstatSync(file);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/** Puts the new build next to the old one, named by its number, and writes the link the same way as before. */
+function newLink(server: Server, to: number) {
+  const old = fs.readlinkSync(server.artifacts);
+  const parent = path.dirname(fs.realpathSync(server.artifacts));
+  let dir = path.join(parent, String(to));
+  for (let n = 2; exists(dir); n++) dir = path.join(parent, `${to}-${n}`);
+  return { old, new: path.isAbsolute(old) ? dir : path.relative(fs.realpathSync(server.root), dir) };
+}
+
+function makeLink(target: string, file: string) {
+  // Windows allows junctions without administrator rights, but only with a full path.
+  if (process.platform === 'win32') fs.symlinkSync(path.resolve(path.dirname(file), target), file, 'junction');
+  else fs.symlinkSync(target, file);
 }
 
 /** A newer txAdmin may convert these files, and then an older one refuses to start. */
@@ -174,17 +208,19 @@ export async function rollback(server: Server, opts: { onStep?: (step: string) =
   const backup = path.join(root, journal.backup);
   let kept: string | undefined;
 
-  if (fs.existsSync(backup)) {
-    if (fs.existsSync(artifacts)) {
+  if (exists(backup)) {
+    const built = journal.link ? path.resolve(root, journal.link.new) : artifacts;
+    if (exists(built)) {
       const shipped = new Set(journal.shipped);
       // Not only journal.own: the new server may have created files too, for example txData.
-      for (const name of list(artifacts).filter((n) => !shipped.has(n))) {
+      for (const name of list(built).filter((n) => !shipped.has(n))) {
         if (fs.existsSync(path.join(backup, name))) continue;
-        await move(path.join(artifacts, name), path.join(backup, name));
+        await move(path.join(built, name), path.join(backup, name));
         step(`moved back ${name}`);
       }
       const failed = toolPath(server, `failed-${journal.to}-${Date.now()}`);
-      await move(artifacts, failed);
+      if (journal.link) fs.rmSync(artifacts, { force: true }); // only the link
+      await move(built, failed);
       step('new build moved away');
       if (list(failed).some((n) => !shipped.has(n))) kept = failed;
       else fs.rmSync(failed, { recursive: true, force: true, maxRetries: 5 });
@@ -199,13 +235,16 @@ export async function rollback(server: Server, opts: { onStep?: (step: string) =
     const saved = toolPath(server, 'txdata', name);
     if (!fs.existsSync(saved) || versionOf(current) <= versionOf(saved)) continue;
     // Copy next to it first, so there is never half a file. The converted one stays for safety.
+    const converted = `${current}.from-${journal.to}`;
     fs.copyFileSync(saved, `${current}.tmp`);
-    fs.copyFileSync(current, `${current}.from-${journal.to}`);
+    fs.copyFileSync(current, converted);
+    for (const file of [`${current}.tmp`, converted]) sameOwner(current, file);
     fs.renameSync(`${current}.tmp`, current);
     restoredTxFiles.push(name);
   }
   step('txAdmin files checked');
   finish(server);
+  adopt(server);
   return { kept, restoredTxFiles };
 }
 
@@ -229,8 +268,10 @@ export function commit(server: Server, started: { pid?: number } = {}): string[]
   const before = readState(server);
   const file = toolPath(server, 'backups.json');
   const known = readJson<KnownBackup[]>(file) ?? [];
-  if (!known.some((b) => b.dir === journal.backup)) {
-    known.push({ dir: journal.backup, files: before && before.build === journal.from ? before.files : null });
+  // With a link, the old build is still in its own folder, so the renamed link is not needed.
+  const oldDir = journal.link ? path.relative(root, path.resolve(root, journal.link.old)) : journal.backup;
+  if (!known.some((b) => b.dir === oldDir)) {
+    known.push({ dir: oldDir, files: before && before.build === journal.from ? before.files : null });
     writeJson(file, known);
   }
 
@@ -238,9 +279,13 @@ export function commit(server: Server, started: { pid?: number } = {}): string[]
   const keptForUser: string[] = [];
   for (const old of known) {
     const dir = path.join(root, old.dir);
-    if (!isBackupName(old.dir) || path.basename(old.dir) !== old.dir || !fs.existsSync(dir)) continue;
-    if (old.dir !== journal.backup) {
-      if (old.files && !changedFiles(dir, old.files).length) {
+    if (!fs.existsSync(dir)) continue;
+    if (old.dir !== oldDir) {
+      const name = path.basename(old.dir);
+      const plain = name === old.dir && !isLink(dir) && (isBackupName(name) || (!!journal.link && isBuildName(name)));
+      const active = fs.realpathSync(dir) === fs.realpathSync(server.artifacts);
+      if (active) continue;
+      if (plain && old.files && !changedFiles(dir, old.files).length) {
         try {
           fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
           continue;
@@ -255,12 +300,48 @@ export function commit(server: Server, started: { pid?: number } = {}): string[]
   });
   writeJson(file, keep);
   finish(server);
+  // Last, because the journal needs it to undo the update.
+  if (journal.link) fs.rmSync(path.join(root, journal.backup), { force: true });
+  adopt(server);
   return keptForUser;
 }
 
 function finish(server: Server) {
   fs.rmSync(journalFile(server), { force: true });
   fs.rmSync(stagingDir(server), { recursive: true, force: true, maxRetries: 5 });
+}
+
+// ---- owner ---------------------------------------------------------------------------
+const isRoot = () => process.getuid?.() === 0;
+
+/** Who the server belongs to. Only matters when root updates a server that runs as somebody else. */
+export function ownerOf(server: Server): { uid: number; gid: number } | undefined {
+  if (!isRoot()) return undefined;
+  const { uid, gid } = fs.statSync(server.artifacts);
+  return uid === 0 ? undefined : { uid, gid };
+}
+
+function sameOwner(like: string, file: string) {
+  if (!isRoot()) return;
+  const { uid, gid } = fs.statSync(like);
+  fs.chownSync(file, uid, gid);
+}
+
+/** Without this, a server that runs as its own user could not write into a build that root unpacked. */
+export function giveTo(owner: { uid: number; gid: number } | undefined, dir: string) {
+  if (!owner) return;
+  fs.lchownSync(dir, owner.uid, owner.gid);
+  if (!fs.lstatSync(dir).isDirectory()) return;
+  for (const name of fs.readdirSync(dir)) giveTo(owner, path.join(dir, name));
+}
+
+/** The link and the files of fx-pkg itself, so the user can also run fx-pkg without root. */
+function adopt(server: Server) {
+  const owner = ownerOf(server);
+  if (!owner) return;
+  if (isLink(server.artifacts)) fs.lchownSync(server.artifacts, owner.uid, owner.gid);
+  fs.lchownSync(path.dirname(toolPath(server)), owner.uid, owner.gid);
+  giveTo(owner, toolPath(server));
 }
 
 // ---- lock --------------------------------------------------------------------------

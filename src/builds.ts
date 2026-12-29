@@ -4,7 +4,7 @@ import path from 'node:path';
 import { brokenReason, buildsBehind, type Build, type Catalog } from './cfx.js';
 import { download, unpack } from './download.js';
 import { readBuild, toolPath, type Server } from './server.js';
-import { stagingDir } from './swap.js';
+import { giveTo, ownerOf, stagingDir } from './swap.js';
 import { ask, BACK, bar, dim, onInterrupt, SKIP, task, yellow, type Step } from './ui.js';
 
 export function behindText(catalog: Catalog, from: number, to: number) {
@@ -103,6 +103,7 @@ export async function fetchBuild(server: Server, build: Build) {
         await unpack(archive, staging, server.os, abort.signal);
         const found = readBuild(staging, server.os);
         if (found !== build.id) throw new Error(`The download is not build ${build.id}${found ? ` but ${found}` : ''}. Nothing was changed.`);
+        if (fs.existsSync(server.artifacts)) giveTo(ownerOf(server), staging);
       }, 'Unpacked');
     });
   } catch (error) {

@@ -13,6 +13,7 @@ import {
   currentOs, detectGame, expandPath, findServer, knownServers, readBuild, readState, rememberServer, serversIn,
   TOOL_DIR, txProfiles, writeState, type Server,
 } from './server.js';
+import { isRoot } from './service.js';
 import { changedFiles, commit, InUse, lock, pendingJournal, rollback, stagingDir, swap, type Journal } from './swap.js';
 import { ask, BACK, bold, currentRow, decide, dim, flow, green, onInterrupt, quit, red, SKIP, task, wipeTo, yellow } from './ui.js';
 
@@ -295,7 +296,7 @@ async function replaceBuild(server: Server, game: Game, from: number | null, to:
 
 /** Files inside the build's own folders cannot move along, because they may not fit the new one. */
 function tellAboutBackup(server: Server, journal: Journal, before: Record<string, [number, number]> | null) {
-  const backup = path.join(server.root, journal.backup);
+  const backup = journal.link ? path.resolve(server.root, journal.link.old) : path.join(server.root, journal.backup);
   if (!before) {
     p.log.info(`fx-pkg did not install the old build, so it cannot tell if you changed files in it.\nIf you did, they are in ${backup}\nThat folder is never deleted for you.`);
     return;
@@ -361,7 +362,7 @@ async function stopOrAsk(server: Server, ownPid?: number): Promise<{ how: StopMe
     if (how.kind !== 'service') {
       return task('Stopping server', () => stopServer(how, procs), (ok) => (ok ? 'Server stopped' : 'The server did not stop yet'));
     }
-    p.log.step(`Stopping ${how.unit}, sudo may ask for your password`);
+    p.log.step(`Stopping ${how.unit}${isRoot() ? '' : ', sudo may ask for your password'}`);
     try {
       return await stopServer(how, procs);
     } catch (error) {
