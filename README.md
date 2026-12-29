@@ -38,6 +38,20 @@ This also works for servers you set up by hand. fx-pkg shows your build, how man
 
 If the new build does not start, your old one comes back on its own. If something else goes wrong halfway, even a power cut, run `npx fx-pkg update` again and it offers to undo the update.
 
+## Go back to the previous build
+
+```sh
+npx fx-pkg rollback
+```
+
+For when a new build starts fine but causes trouble later. fx-pkg takes the old build from your backup, swaps it like in an update and checks that your server starts. If it does not, the current build comes back. `txData`, resources and configs stay as they are now.
+
+A newer txAdmin sometimes converts its data so that an older one cannot read it. fx-pkg then asks if it may use the copy from before the update. Bans, warnings and settings since then would be missing, but the newer files stay next to them.
+
+The build you leave becomes the backup, so running it again brings you back to it.
+
+## Your files and your server
+
 ### What happens to my files?
 
 `txData`, resources, configs and anything else you put into the artifacts folder moves to the new build. Files that belong to the build itself, like `run.sh`, are replaced. If you changed one of those, your version is in the backup.

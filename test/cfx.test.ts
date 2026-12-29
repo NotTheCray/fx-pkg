@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { brokenReason, buildsBehind, loadCatalog, parseBroken, type Fetch } from '../src/cfx.js';
+import { brokenReason, buildsBehind, loadBroken, loadCatalog, parseBroken, type Fetch } from '../src/cfx.js';
 import { download } from '../src/download.js';
 import { tempDir } from './helpers.js';
 
@@ -55,6 +55,16 @@ test('broken builds can be ranges, and their text is cleaned', () => {
   assert.equal(brokenReason(list, 10300), 'bad [31m');
   assert.equal(brokenReason(list, 38386), 'voice');
   assert.equal(brokenReason(list, 10310), undefined);
+});
+
+test('broken builds can be loaded on their own', async () => {
+  const urls: string[] = [];
+  const list = await loadBroken(async (url) => {
+    urls.push(url);
+    return new Response(JSON.stringify({ brokenArtifacts: [{ artifact: '10268-10309', reason: 'crashes' }] }));
+  });
+  assert.equal(brokenReason(list, 10300), 'crashes');
+  assert.equal(urls.length, 1);
 });
 
 test('counts how far behind a build is', () => {

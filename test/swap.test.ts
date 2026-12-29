@@ -1,33 +1,15 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import type { Os } from '../src/cfx.js';
-import { changedFiles, commit, giveTo, InUse, lock, manifestOf, ownerOf, pendingJournal, rollback, setMoveRetries, sortFiles, stagingDir, swap } from '../src/swap.js';
-import { readState, toolPath, writeState, type Manifest, type Server } from '../src/server.js';
-import { buildFiles, server, tempDir, tree, write } from './helpers.js';
+import { changedFiles, commit, convertedTxFiles, giveTo, InUse, lock, manifestOf, ownerOf, pendingJournal, readBackups, rollback, setMoveRetries, sortFiles, stagingDir, swap } from '../src/swap.js';
+import { readJson, readState, toolPath, writeJson, writeState, type Manifest, type Server } from '../src/server.js';
+import { buildFiles, linked, server, setup, tempDir, tree, updateTo, userData, write } from './helpers.js';
 
 setMoveRetries(2);
 class Crash extends Error {}
 
-const userData = {
-  'txData/admins.json': '["me"]',
-  'txData/default/config.json': '{"version":2,"name":"mine"}',
-  'txData/default/data/playersDB.json': '{"version":5,"players":["a"]}',
-  'myserver-data/server.cfg': 'sv_hostname mine',
-  'server.cfg': 'cfg',
-};
-
-/** txData sits inside the artifacts folder, which is what txAdmin does on Linux. */
-function setup(root: string, os: Os) {
-  write(path.join(root, 'artifacts'), { ...buildFiles(os, 100), ...userData });
-  if (os === 'windows') {
-    fs.renameSync(path.join(root, 'artifacts/txData'), path.join(root, 'txData'));
-  }
-  const s = server(root, os);
-  write(stagingDir(s), buildFiles(os, 200, { 'new.json': 'new' }));
-  return s;
-}
 /** The file list fx-pkg would have saved when it installed the old build. */
 const shippedBy = (os: Os, s: Server): Manifest =>
   Object.fromEntries(Object.entries(manifestOf(s.artifacts)).filter(([name]) => name in buildFiles(os, 1)));
@@ -104,14 +86,6 @@ test('txAdmin files come back only when the new txAdmin converted them', async (
   assert.equal(fs.readFileSync(path.join(profile, 'config.json'), 'utf8'), userData['txData/default/config.json']);
   assert.match(fs.readFileSync(path.join(profile, 'data/playersDB.json'), 'utf8'), /"b"/); // the newer player stays
 });
-
-/** Runs a complete update and returns what commit() kept for the user. */
-async function updateTo(s: Server, from: number, to: number) {
-  if (!fs.existsSync(stagingDir(s))) write(stagingDir(s), buildFiles(s.os, to));
-  const state = readState(s);
-  await swap(s, { game: 'redm', from, to, before: state?.build === from ? state.files : null });
-  return commit(s);
-}
 
 test('two updates in a row keep user files and only the newest backup', async (t) => {
   const root = tempDir(t);
@@ -235,16 +209,6 @@ test('only one run works on a server, and an old lock does not block it', (t) =>
   lock(s)();
 });
 
-/** Builds in folders of their own, and a link that points at the active one. */
-function linked(root: string, os: Os, relative = false) {
-  const files = { ...buildFiles(os, 100), ...userData };
-  write(path.join(root, '38435'), files);
-  const target = relative && process.platform !== 'win32' ? '38435' : path.join(root, '38435');
-  fs.symlinkSync(target, path.join(root, 'current'), 'junction');
-  const s = server(root, os, 'current');
-  write(stagingDir(s), buildFiles(os, 200, { 'new.json': 'new' }));
-  return s;
-}
 const linkOptions = { game: 'redm', from: 38435, to: 38790, before: null } as const;
 
 for (const relative of [false, true]) {
@@ -307,4 +271,256 @@ test('as root, everything ends up with the owner of the server', { skip: process
   for (const entry of fs.readdirSync(root, { recursive: true }) as string[]) {
     assert.equal(fs.lstatSync(path.join(root, entry)).uid, 1000, entry);
   }
+});
+
+// ---- going back to the previous build ------------------------------------------------
+const txFile = (s: Server, name: string) =>
+  path.join(s.os === 'windows' ? s.root : s.artifacts, 'txData/default', name);
+const convert = (s: Server) => fs.writeFileSync(txFile(s, 'config.json'), '{"version":3,"name":"newer"}');
+
+/** The copy of the txAdmin files that belongs to the newest backup. */
+function txCopy(s: Server) {
+  const newest = readJson<{ tx?: string }[]>(toolPath(s, 'backups.json'))!.at(-1)!;
+  const dir = toolPath(s, newest.tx ?? 'txdata');
+  return { dir, names: convertedTxFiles(s, dir) };
+}
+
+function goBackTo(s: Server, from: number, to: number, extra: Partial<Parameters<typeof swap>[1]> = {}) {
+  if (!extra.reuse) write(stagingDir(s), buildFiles(s.os, to));
+  return swap(s, { game: 'redm', from, to, before: readState(s)!.files, kind: 'rollback', ...extra });
+}
+
+/** On build 200, whose txAdmin converted the config. */
+async function converted(root: string, os: Os) {
+  const s = setup(root, os);
+  await updateTo(s, 100, 200);
+  convert(s);
+  return s;
+}
+
+test('a failed update does not replace the txAdmin copy of the previous build', async (t) => {
+  const s = await converted(tempDir(t), 'linux');
+  write(stagingDir(s), buildFiles('linux', 300));
+  await swap(s, { game: 'redm', from: 200, to: 300, before: readState(s)!.files });
+  await rollback(s);
+  const copy = txCopy(s);
+  assert.deepEqual(copy.names, [path.join('default', 'config.json')]);
+  assert.equal(readJson<{ version: number }>(path.join(copy.dir, 'default/config.json'))!.version, 2);
+  assert.equal(fs.readdirSync(toolPath(s)).filter((n) => n.startsWith('txdata')).length, 1);
+});
+
+test('txAdmin files are set back and the newer ones stay next to them', async (t) => {
+  const s = await converted(tempDir(t), 'linux');
+  fs.writeFileSync(txFile(s, 'data/playersDB.json'), '{"version":5,"players":["a","b"]}');
+  await goBackTo(s, 200, 100, { restore: txCopy(s) });
+  commit(s);
+  assert.equal(readState(s)!.build, 100);
+  assert.equal(fs.readFileSync(txFile(s, 'config.json'), 'utf8'), userData['txData/default/config.json']);
+  assert.match(fs.readFileSync(txFile(s, 'config.json.from-200'), 'utf8'), /"newer"/);
+  assert.match(fs.readFileSync(txFile(s, 'data/playersDB.json'), 'utf8'), /"b"/);
+  assert.ok(!fs.existsSync(txFile(s, 'data/playersDB.json.from-200')));
+});
+
+test('an earlier .from file is not overwritten', async (t) => {
+  const s = await converted(tempDir(t), 'linux');
+  fs.writeFileSync(txFile(s, 'config.json.from-200'), 'from last time');
+  await goBackTo(s, 200, 100, { restore: txCopy(s) });
+  commit(s);
+  assert.equal(fs.readFileSync(txFile(s, 'config.json.from-200'), 'utf8'), 'from last time');
+  assert.match(fs.readFileSync(txFile(s, 'config.json.from-200-2'), 'utf8'), /"newer"/);
+});
+
+for (const os of ['windows', 'linux'] as const) {
+  test(`${os}: a crash after any step of a rollback can be undone completely`, async (t) => {
+    const names: string[] = [];
+    const probe = await converted(tempDir(t), os);
+    await goBackTo(probe, 200, 100, { restore: txCopy(probe), onStep: (n) => names.push(n) });
+    assert.ok(names.some((n) => n.startsWith('restored ')));
+    for (const crashAt of names) {
+      const root = tempDir(t);
+      const s = await converted(root, os);
+      const before = tree(root);
+      await assert.rejects(goBackTo(s, 200, 100, {
+        restore: txCopy(s), onStep: (n) => { if (n === crashAt) throw new Crash(); },
+      }), Crash);
+      assert.equal(pendingJournal(s)!.done, undefined);
+      await rollback(s);
+      assert.deepEqual(tree(root), before, `crashed after "${crashAt}"`);
+    }
+  });
+
+  test(`${os}: a crash while undoing a rollback can be undone too`, async (t) => {
+    const names: string[] = [];
+    const probe = await converted(tempDir(t), os);
+    await goBackTo(probe, 200, 100, { restore: txCopy(probe) });
+    assert.equal(pendingJournal(probe)!.done, true);
+    await rollback(probe, { onStep: (n) => names.push(n) });
+    for (const crashAt of names) {
+      const root = tempDir(t);
+      const s = await converted(root, os);
+      const before = tree(root);
+      await goBackTo(s, 200, 100, { restore: txCopy(s) });
+      await assert.rejects(rollback(s, { onStep: (n) => { if (n === crashAt) throw new Crash(); } }), Crash);
+      await rollback(s);
+      assert.deepEqual(tree(root), before, `crashed after "${crashAt}"`);
+    }
+  });
+}
+
+test('unknown files stay unknown', async (t) => {
+  const s = setup(tempDir(t), 'linux');
+  await updateTo(s, 100, 200);
+  await goBackTo(s, 200, 100, { files: null });
+  commit(s);
+  assert.equal(readState(s)!.files, null);
+  await updateTo(s, 100, 300);
+  assert.ok((await updateTo(s, 300, 400)).includes('artifacts.backup-100-2'));
+});
+
+/** Updated from 38435 to 38790, both in folders of their own. */
+async function linkedAndUpdated(root: string) {
+  const s = linked(root, 'linux');
+  await swap(s, linkOptions);
+  commit(s);
+  return s;
+}
+
+test('with a link, going back reuses the old folder', async (t) => {
+  const root = tempDir(t);
+  const s = await linkedAndUpdated(root);
+  await goBackTo(s, 38790, 38435, { reuse: path.join(root, '38435'), files: null });
+  commit(s);
+  assert.equal(fs.realpathSync(s.artifacts), fs.realpathSync(path.join(root, '38435')));
+  assert.deepEqual(fs.readdirSync(root).sort(), ['.fx-pkg', '38435', '38790', 'current']);
+  assert.equal(tree(root)['38435/txData/admins.json'], '["me"]');
+  assert.equal(tree(root)['38790/txData/admins.json'], undefined);
+});
+
+test('with a link, undoing a rollback never deletes a build', async (t) => {
+  const names: string[] = [];
+  const probe = tempDir(t);
+  await goBackTo(await linkedAndUpdated(probe), 38790, 38435, { reuse: path.join(probe, '38435'), onStep: (n) => names.push(n) });
+  for (const crashAt of names) {
+    const root = tempDir(t);
+    const s = await linkedAndUpdated(root);
+    const before = tree(root);
+    await assert.rejects(goBackTo(s, 38790, 38435, {
+      reuse: path.join(root, '38435'), onStep: (n) => { if (n === crashAt) throw new Crash(); },
+    }), Crash);
+    assert.equal((await rollback(s)).kept, undefined);
+    assert.deepEqual(tree(root), before, `crashed after "${crashAt}"`);
+    assert.equal(fs.realpathSync(s.artifacts), fs.realpathSync(path.join(root, '38790')));
+    assert.deepEqual(fs.readdirSync(root).sort(), ['.fx-pkg', '38435', '38790', 'current'], `crashed after "${crashAt}"`);
+  }
+});
+
+test('a journal of 1.0.x can still be undone', async (t) => {
+  const s = setup(tempDir(t), 'linux');
+  await swap(s, options);
+  const { kind, savedIn, done, ...old } = pendingJournal(s)!;
+  assert.deepEqual([kind, done], ['update', true]);
+  fs.renameSync(toolPath(s, savedIn!), toolPath(s, 'txdata'));
+  writeJson(toolPath(s, 'journal.json'), old);
+  convert(s);
+  assert.equal((await rollback(s)).restoredTxFiles.length, 1);
+  assert.equal(fs.readFileSync(txFile(s, 'config.json'), 'utf8'), userData['txData/default/config.json']);
+});
+
+test('undoing a switch does not overwrite an earlier .from file either', async (t) => {
+  const s = setup(tempDir(t), 'linux');
+  fs.writeFileSync(txFile(s, 'config.json.from-200'), 'weeks of settings');
+  await swap(s, options);
+  convert(s);
+  await rollback(s);
+  assert.equal(fs.readFileSync(txFile(s, 'config.json.from-200'), 'utf8'), 'weeks of settings');
+  assert.match(fs.readFileSync(txFile(s, 'config.json.from-200-2'), 'utf8'), /"newer"/);
+});
+
+test('undoing a rollback keeps what the old build wrote in the meantime', async (t) => {
+  const s = await converted(tempDir(t), 'linux');
+  await goBackTo(s, 200, 100, { restore: txCopy(s) });
+  fs.writeFileSync(txFile(s, 'config.json'), '{"version":2,"name":"days later"}');
+  const { keptTxFiles } = await rollback(s);
+  assert.match(fs.readFileSync(txFile(s, 'config.json'), 'utf8'), /"newer"/);
+  assert.deepEqual(keptTxFiles, [txFile(s, 'config.json.from-100')]);
+  assert.match(fs.readFileSync(keptTxFiles[0]!, 'utf8'), /days later/);
+});
+
+test('a player database without a config next to it is kept as well', async (t) => {
+  const s = await converted(tempDir(t), 'linux');
+  fs.writeFileSync(txFile(s, 'data/playersDB.json'), '{"version":6,"players":["a","b"]}');
+  fs.rmSync(txFile(s, 'config.json'));
+  await goBackTo(s, 200, 100, { restore: txCopy(s) });
+  commit(s);
+  assert.match(fs.readFileSync(txFile(s, 'data/playersDB.json'), 'utf8'), /"version":5/);
+  assert.match(fs.readFileSync(txFile(s, 'data/playersDB.json.from-200'), 'utf8'), /"b"/);
+});
+
+/** Runs commit() and stops it like a power cut, right before the file or folder is removed. */
+function crashBeforeRemoving(t: TestContext, name: string, run: () => void) {
+  const real = fs.rmSync;
+  const mocked = t.mock.method(fs, 'rmSync', (file: fs.PathLike, opts?: fs.RmOptions) => {
+    if (path.basename(String(file)) === name) throw new Crash();
+    real(file, opts);
+  });
+  assert.throws(run, Crash);
+  mocked.mock.restore();
+}
+
+test('a crash in commit never costs the only copy of a build', async (t) => {
+  const root = tempDir(t);
+  const s = setup(root, 'linux');
+  writeState(s, { version: 1, game: 'redm', build: 100, files: shippedBy('linux', s) });
+  await updateTo(s, 100, 200);
+  await goBackTo(s, 200, 100, { files: manifestOf(path.join(root, 'artifacts.backup-100')) });
+  crashBeforeRemoving(t, 'journal.json', () => commit(s));
+  assert.ok(fs.existsSync(path.join(root, 'artifacts.backup-100/run.sh')));
+  await rollback(s);
+  assert.match(tree(root)['artifacts/run.sh']!, /200/);
+  assert.match(tree(root)['artifacts.backup-100/run.sh']!, /100/);
+  assert.deepEqual(readBackups(s).map((b) => b.dir), ['artifacts.backup-100']);
+});
+
+test('old backups are still deleted if the first try was interrupted', async (t) => {
+  const root = tempDir(t);
+  const s = setup(root, 'linux');
+  writeState(s, { version: 1, game: 'redm', build: 100, files: shippedBy('linux', s) });
+  await updateTo(s, 100, 200);
+  write(stagingDir(s), buildFiles('linux', 300));
+  await swap(s, { game: 'redm', from: 200, to: 300, before: readState(s)!.files });
+  // commit() copes with folders it cannot delete, so this one does not throw.
+  const real = fs.rmSync;
+  const mocked = t.mock.method(fs, 'rmSync', (file: fs.PathLike, opts?: fs.RmOptions) => {
+    if (path.basename(String(file)) === 'artifacts.backup-100') throw new Error('in use');
+    real(file, opts);
+  });
+  commit(s);
+  mocked.mock.restore();
+  await updateTo(s, 300, 400);
+  assert.ok(!fs.existsSync(path.join(root, 'artifacts.backup-100')));
+});
+
+test('with a link, a data path inside the real folder moves along', async (t) => {
+  const root = tempDir(t);
+  const s = linked(root, 'linux');
+  await swap(s, linkOptions);
+  commit(s);
+  convert(s);
+  const direct = { ...s, txData: path.join(fs.realpathSync(root), '38790', 'txData') };
+  await goBackTo(direct, 38790, 38435, { reuse: path.join(root, '38435'), files: null, restore: txCopy(direct) });
+  assert.equal(fs.readFileSync(txFile(s, 'config.json'), 'utf8'), userData['txData/default/config.json']);
+  assert.ok(!fs.existsSync(path.join(root, '38790/txData')));
+  const { kept } = await rollback(direct);
+  assert.equal(kept, undefined);
+  assert.match(fs.readFileSync(txFile(s, 'config.json'), 'utf8'), /"newer"/);
+  assert.equal(tree(root)['38790/txData/admins.json'], '["me"]');
+});
+
+test('two switches at the same moment keep their txAdmin copies apart', async (t) => {
+  t.mock.method(Date, 'now', () => 1.7e12);
+  const s = await converted(tempDir(t), 'linux');
+  write(stagingDir(s), buildFiles('linux', 300));
+  await swap(s, { game: 'redm', from: 200, to: 300, before: readState(s)!.files });
+  await rollback(s);
+  assert.equal(txCopy(s).names.length, 1);
 });
