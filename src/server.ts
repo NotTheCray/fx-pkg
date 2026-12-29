@@ -20,7 +20,8 @@ export interface State {
   version: 1;
   game: Game;
   build: number;
-  files: Manifest;
+  /** null when nobody knows what the build shipped. */
+  files: Manifest | null;
   /** systemd service created by fx-pkg. */
   service?: string;
   /** Process that fx-pkg started in the background on Linux. */

@@ -3,8 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import type { Os } from '../src/cfx.js';
-import { changedFiles, commit, giveTo, InUse, lock, manifestOf, ownerOf, pendingJournal, rollback, setMoveRetries, sortFiles, stagingDir, swap } from '../src/swap.js';
-import { readState, toolPath, writeState, type Manifest, type Server } from '../src/server.js';
+import { changedFiles, commit, convertedTxFiles, giveTo, InUse, lock, manifestOf, ownerOf, pendingJournal, rollback, setMoveRetries, sortFiles, stagingDir, swap } from '../src/swap.js';
+import { readJson, readState, toolPath, writeJson, writeState, type Manifest, type Server } from '../src/server.js';
 import { buildFiles, server, tempDir, tree, write } from './helpers.js';
 
 setMoveRetries(2);
@@ -307,4 +307,157 @@ test('as root, everything ends up with the owner of the server', { skip: process
   for (const entry of fs.readdirSync(root, { recursive: true }) as string[]) {
     assert.equal(fs.lstatSync(path.join(root, entry)).uid, 1000, entry);
   }
+});
+
+// ---- going back to the previous build ------------------------------------------------
+const txFile = (s: Server, name: string) =>
+  path.join(s.os === 'windows' ? s.root : s.artifacts, 'txData/default', name);
+const convert = (s: Server) => fs.writeFileSync(txFile(s, 'config.json'), '{"version":3,"name":"newer"}');
+
+/** The copy of the txAdmin files that belongs to the newest backup. */
+function txCopy(s: Server) {
+  const newest = readJson<{ tx?: string }[]>(toolPath(s, 'backups.json'))!.at(-1)!;
+  const dir = toolPath(s, newest.tx ?? 'txdata');
+  return { dir, names: convertedTxFiles(s, dir) };
+}
+
+function goBackTo(s: Server, from: number, to: number, extra: Partial<Parameters<typeof swap>[1]> = {}) {
+  if (!extra.reuse) write(stagingDir(s), buildFiles(s.os, to));
+  return swap(s, { game: 'redm', from, to, before: readState(s)!.files, kind: 'rollback', ...extra });
+}
+
+/** On build 200, whose txAdmin converted the config. */
+async function converted(root: string, os: Os) {
+  const s = setup(root, os);
+  await updateTo(s, 100, 200);
+  convert(s);
+  return s;
+}
+
+test('a failed update does not replace the txAdmin copy of the previous build', async (t) => {
+  const s = await converted(tempDir(t), 'linux');
+  write(stagingDir(s), buildFiles('linux', 300));
+  await swap(s, { game: 'redm', from: 200, to: 300, before: readState(s)!.files });
+  await rollback(s);
+  const copy = txCopy(s);
+  assert.deepEqual(copy.names, [path.join('default', 'config.json')]);
+  assert.equal(readJson<{ version: number }>(path.join(copy.dir, 'default/config.json'))!.version, 2);
+  assert.equal(fs.readdirSync(toolPath(s)).filter((n) => n.startsWith('txdata')).length, 1);
+});
+
+test('txAdmin files are set back and the newer ones stay next to them', async (t) => {
+  const s = await converted(tempDir(t), 'linux');
+  fs.writeFileSync(txFile(s, 'data/playersDB.json'), '{"version":5,"players":["a","b"]}');
+  await goBackTo(s, 200, 100, { restore: txCopy(s) });
+  commit(s);
+  assert.equal(readState(s)!.build, 100);
+  assert.equal(fs.readFileSync(txFile(s, 'config.json'), 'utf8'), userData['txData/default/config.json']);
+  assert.match(fs.readFileSync(txFile(s, 'config.json.from-200'), 'utf8'), /"newer"/);
+  assert.match(fs.readFileSync(txFile(s, 'data/playersDB.json'), 'utf8'), /"b"/);
+  assert.ok(!fs.existsSync(txFile(s, 'data/playersDB.json.from-200')));
+});
+
+test('an earlier .from file is not overwritten', async (t) => {
+  const s = await converted(tempDir(t), 'linux');
+  fs.writeFileSync(txFile(s, 'config.json.from-200'), 'from last time');
+  await goBackTo(s, 200, 100, { restore: txCopy(s) });
+  commit(s);
+  assert.equal(fs.readFileSync(txFile(s, 'config.json.from-200'), 'utf8'), 'from last time');
+  assert.match(fs.readFileSync(txFile(s, 'config.json.from-200-2'), 'utf8'), /"newer"/);
+});
+
+for (const os of ['windows', 'linux'] as const) {
+  test(`${os}: a crash after any step of a rollback can be undone completely`, async (t) => {
+    const names: string[] = [];
+    const probe = await converted(tempDir(t), os);
+    await goBackTo(probe, 200, 100, { restore: txCopy(probe), onStep: (n) => names.push(n) });
+    assert.ok(names.some((n) => n.startsWith('restored ')));
+    for (const crashAt of names) {
+      const root = tempDir(t);
+      const s = await converted(root, os);
+      const before = tree(root);
+      await assert.rejects(goBackTo(s, 200, 100, {
+        restore: txCopy(s), onStep: (n) => { if (n === crashAt) throw new Crash(); },
+      }), Crash);
+      assert.equal(pendingJournal(s)!.done, undefined);
+      await rollback(s);
+      assert.deepEqual(tree(root), before, `crashed after "${crashAt}"`);
+    }
+  });
+
+  test(`${os}: a crash while undoing a rollback can be undone too`, async (t) => {
+    const names: string[] = [];
+    const probe = await converted(tempDir(t), os);
+    await goBackTo(probe, 200, 100, { restore: txCopy(probe) });
+    assert.equal(pendingJournal(probe)!.done, true);
+    await rollback(probe, { onStep: (n) => names.push(n) });
+    for (const crashAt of names) {
+      const root = tempDir(t);
+      const s = await converted(root, os);
+      const before = tree(root);
+      await goBackTo(s, 200, 100, { restore: txCopy(s) });
+      await assert.rejects(rollback(s, { onStep: (n) => { if (n === crashAt) throw new Crash(); } }), Crash);
+      await rollback(s);
+      assert.deepEqual(tree(root), before, `crashed after "${crashAt}"`);
+    }
+  });
+}
+
+test('unknown files stay unknown', async (t) => {
+  const s = setup(tempDir(t), 'linux');
+  await updateTo(s, 100, 200);
+  await goBackTo(s, 200, 100, { files: null });
+  commit(s);
+  assert.equal(readState(s)!.files, null);
+  await updateTo(s, 100, 300);
+  assert.ok((await updateTo(s, 300, 400)).includes('artifacts.backup-100-2'));
+});
+
+/** Updated from 38435 to 38790, both in folders of their own. */
+async function linkedAndUpdated(root: string) {
+  const s = linked(root, 'linux');
+  await swap(s, linkOptions);
+  commit(s);
+  return s;
+}
+
+test('with a link, going back reuses the old folder', async (t) => {
+  const root = tempDir(t);
+  const s = await linkedAndUpdated(root);
+  await goBackTo(s, 38790, 38435, { reuse: path.join(root, '38435'), files: null });
+  commit(s);
+  assert.equal(fs.realpathSync(s.artifacts), fs.realpathSync(path.join(root, '38435')));
+  assert.deepEqual(fs.readdirSync(root).sort(), ['.fx-pkg', '38435', '38790', 'current']);
+  assert.equal(tree(root)['38435/txData/admins.json'], '["me"]');
+  assert.equal(tree(root)['38790/txData/admins.json'], undefined);
+});
+
+test('with a link, undoing a rollback never deletes a build', async (t) => {
+  const names: string[] = [];
+  const probe = tempDir(t);
+  await goBackTo(await linkedAndUpdated(probe), 38790, 38435, { reuse: path.join(probe, '38435'), onStep: (n) => names.push(n) });
+  for (const crashAt of names) {
+    const root = tempDir(t);
+    const s = await linkedAndUpdated(root);
+    const before = tree(root);
+    await assert.rejects(goBackTo(s, 38790, 38435, {
+      reuse: path.join(root, '38435'), onStep: (n) => { if (n === crashAt) throw new Crash(); },
+    }), Crash);
+    assert.equal((await rollback(s)).kept, undefined);
+    assert.deepEqual(tree(root), before, `crashed after "${crashAt}"`);
+    assert.equal(fs.realpathSync(s.artifacts), fs.realpathSync(path.join(root, '38790')));
+    assert.deepEqual(fs.readdirSync(root).sort(), ['.fx-pkg', '38435', '38790', 'current'], `crashed after "${crashAt}"`);
+  }
+});
+
+test('a journal of 1.0.x can still be undone', async (t) => {
+  const s = setup(tempDir(t), 'linux');
+  await swap(s, options);
+  const { kind, savedIn, done, ...old } = pendingJournal(s)!;
+  assert.deepEqual([kind, done], ['update', true]);
+  fs.renameSync(toolPath(s, savedIn!), toolPath(s, 'txdata'));
+  writeJson(toolPath(s, 'journal.json'), old);
+  convert(s);
+  assert.equal((await rollback(s)).restoredTxFiles.length, 1);
+  assert.equal(fs.readFileSync(txFile(s, 'config.json'), 'utf8'), userData['txData/default/config.json']);
 });
