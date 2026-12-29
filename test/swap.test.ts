@@ -5,29 +5,11 @@ import test from 'node:test';
 import type { Os } from '../src/cfx.js';
 import { changedFiles, commit, convertedTxFiles, giveTo, InUse, lock, manifestOf, ownerOf, pendingJournal, rollback, setMoveRetries, sortFiles, stagingDir, swap } from '../src/swap.js';
 import { readJson, readState, toolPath, writeJson, writeState, type Manifest, type Server } from '../src/server.js';
-import { buildFiles, server, tempDir, tree, write } from './helpers.js';
+import { buildFiles, linked, server, setup, tempDir, tree, updateTo, userData, write } from './helpers.js';
 
 setMoveRetries(2);
 class Crash extends Error {}
 
-const userData = {
-  'txData/admins.json': '["me"]',
-  'txData/default/config.json': '{"version":2,"name":"mine"}',
-  'txData/default/data/playersDB.json': '{"version":5,"players":["a"]}',
-  'myserver-data/server.cfg': 'sv_hostname mine',
-  'server.cfg': 'cfg',
-};
-
-/** txData sits inside the artifacts folder, which is what txAdmin does on Linux. */
-function setup(root: string, os: Os) {
-  write(path.join(root, 'artifacts'), { ...buildFiles(os, 100), ...userData });
-  if (os === 'windows') {
-    fs.renameSync(path.join(root, 'artifacts/txData'), path.join(root, 'txData'));
-  }
-  const s = server(root, os);
-  write(stagingDir(s), buildFiles(os, 200, { 'new.json': 'new' }));
-  return s;
-}
 /** The file list fx-pkg would have saved when it installed the old build. */
 const shippedBy = (os: Os, s: Server): Manifest =>
   Object.fromEntries(Object.entries(manifestOf(s.artifacts)).filter(([name]) => name in buildFiles(os, 1)));
@@ -104,14 +86,6 @@ test('txAdmin files come back only when the new txAdmin converted them', async (
   assert.equal(fs.readFileSync(path.join(profile, 'config.json'), 'utf8'), userData['txData/default/config.json']);
   assert.match(fs.readFileSync(path.join(profile, 'data/playersDB.json'), 'utf8'), /"b"/); // the newer player stays
 });
-
-/** Runs a complete update and returns what commit() kept for the user. */
-async function updateTo(s: Server, from: number, to: number) {
-  if (!fs.existsSync(stagingDir(s))) write(stagingDir(s), buildFiles(s.os, to));
-  const state = readState(s);
-  await swap(s, { game: 'redm', from, to, before: state?.build === from ? state.files : null });
-  return commit(s);
-}
 
 test('two updates in a row keep user files and only the newest backup', async (t) => {
   const root = tempDir(t);
@@ -235,16 +209,6 @@ test('only one run works on a server, and an old lock does not block it', (t) =>
   lock(s)();
 });
 
-/** Builds in folders of their own, and a link that points at the active one. */
-function linked(root: string, os: Os, relative = false) {
-  const files = { ...buildFiles(os, 100), ...userData };
-  write(path.join(root, '38435'), files);
-  const target = relative && process.platform !== 'win32' ? '38435' : path.join(root, '38435');
-  fs.symlinkSync(target, path.join(root, 'current'), 'junction');
-  const s = server(root, os, 'current');
-  write(stagingDir(s), buildFiles(os, 200, { 'new.json': 'new' }));
-  return s;
-}
 const linkOptions = { game: 'redm', from: 38435, to: 38790, before: null } as const;
 
 for (const relative of [false, true]) {

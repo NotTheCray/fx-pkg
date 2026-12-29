@@ -46,7 +46,8 @@ export const pendingJournal = (server: Server) => readJson<Journal>(journalFile(
 /** Oldest first. */
 export const readBackups = (server: Server) => readJson<KnownBackup[]>(toolPath(server, 'backups.json')) ?? [];
 
-const list = (dir: string) => {
+/** The names in a folder, or none if it is not there. */
+export const list = (dir: string) => {
   try {
     return fs.readdirSync(dir);
   } catch {
