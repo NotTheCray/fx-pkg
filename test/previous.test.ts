@@ -68,6 +68,14 @@ test('the copy is as old as the update, not as the files in it', async (t) => {
   assert.ok(Math.abs(previousBuild(s)!.savedAt!.getTime() - start) < 60_000);
 });
 
+test('a numbered copy still knows its time', async (t) => {
+  t.mock.method(Date, 'now', () => 1.7e12);
+  const s = setup(tempDir(t), 'linux');
+  fs.mkdirSync(toolPath(s, 'txdata-1700000000000'));
+  await updateTo(s, 100, 200);
+  assert.equal(previousBuild(s)!.savedAt!.getTime(), 1.7e12);
+});
+
 test('without a copy of the txAdmin files, that is known', async (t) => {
   const s = setup(tempDir(t), 'linux');
   fs.rmSync(path.join(s.artifacts, 'txData'), { recursive: true });

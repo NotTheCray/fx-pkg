@@ -157,7 +157,7 @@ export async function swap(server: Server, opts: SwapOptions): Promise<Journal> 
   const journal: Journal = {
     kind: opts.kind ?? 'update', game: opts.game, backup, link, from: opts.from, to: opts.to, shipped,
     files: opts.files === undefined ? manifestOf(opts.reuse ?? staging) : opts.files,
-    saved: [], savedIn: `${TX_FOLDER}-${Date.now()}`,
+    saved: [], savedIn: path.basename(freeName(toolPath(server, `${TX_FOLDER}-${Date.now()}`))),
     txData: inside.startsWith('..') ? txData : inside,
     own: sortFiles(list(server.artifacts), topLevel(opts.before ?? {}), shipped).own,
   };
@@ -258,6 +258,7 @@ function txDataThroughLink(server: Server) {
 
 /** A newer txAdmin may convert these files, and then an older one refuses to start. */
 function saveTxFiles(server: Server, target: string): string[] {
+  fs.mkdirSync(target, { recursive: true }); // also when it stays empty, so the name is taken
   const txData = txDataPath(server);
   return list(txData).flatMap((profile) =>
     TX_FILES.flatMap((file) => {

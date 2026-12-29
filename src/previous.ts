@@ -43,7 +43,7 @@ export function previousBuild(server: Server): Previous | null {
 
 /** Windows gives a copied file the time of the original, so the files in it say nothing. */
 function madeAt(copy: string) {
-  const time = Number(path.basename(copy).slice(TX_FOLDER.length + 1));
+  const time = Number(path.basename(copy).split('-')[1]); // txdata-<time>, maybe with a number after it
   return time ? new Date(time) : fs.statSync(copy).mtime;
 }
 

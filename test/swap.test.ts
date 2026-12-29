@@ -515,3 +515,12 @@ test('with a link, a data path inside the real folder moves along', async (t) =>
   assert.match(fs.readFileSync(txFile(s, 'config.json'), 'utf8'), /"newer"/);
   assert.equal(tree(root)['38790/txData/admins.json'], '["me"]');
 });
+
+test('two switches at the same moment keep their txAdmin copies apart', async (t) => {
+  t.mock.method(Date, 'now', () => 1.7e12);
+  const s = await converted(tempDir(t), 'linux');
+  write(stagingDir(s), buildFiles('linux', 300));
+  await swap(s, { game: 'redm', from: 200, to: 300, before: readState(s)!.files });
+  await rollback(s);
+  assert.equal(txCopy(s).names.length, 1);
+});
