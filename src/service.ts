@@ -62,7 +62,7 @@ export async function installService(root: string): Promise<string> {
     fs.writeFileSync(temp, unitFile(root, os.userInfo().username));
     await asRoot('install', ['-m', '644', temp, path.join(UNIT_DIR, unit)]);
     await asRoot('systemctl', ['daemon-reload']);
-    await asRoot('systemctl', ['enable', unit]);
+    await asRoot('systemctl', ['--quiet', 'enable', unit]);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

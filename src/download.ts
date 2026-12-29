@@ -20,10 +20,14 @@ export async function download(
   const stall = () => stalled.abort(new Error('The download stopped responding. Check your connection and try again.'));
   let timer = setTimeout(stall, STALL_MS);
   try {
-    const response = await (opts.fetcher ?? fetch)(url, { signal });
+    const response = await (opts.fetcher ?? fetch)(url, {
+      signal,
+      // Otherwise the server compresses the archive again and leaves out its size.
+      headers: { 'accept-encoding': 'identity' },
+    });
     if (response.url) assertCfxUrl(response.url); // after redirects
     if (!response.ok || !response.body) throw new Error(`The download failed, the server answered with ${response.status}.`);
-    const total = Number(response.headers.get('content-length')) || 0;
+    const total = response.headers.has('content-encoding') ? 0 : Number(response.headers.get('content-length')) || 0;
     let done = 0;
     const counter = new Transform({
       transform(chunk: Buffer, _, next) {

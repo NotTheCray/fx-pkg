@@ -67,7 +67,10 @@ test('counts how far behind a build is', () => {
 
 test('a download that ends early is rejected and removed', async (t) => {
   const file = path.join(tempDir(t), 'a.zip');
-  const fetcher: Fetch = async () => new Response('short', { headers: { 'content-length': '10' } });
+  const fetcher: Fetch = async (_, init) => {
+    assert.equal(new Headers(init?.headers).get('accept-encoding'), 'identity'); // the size is missing without it
+    return new Response('short', { headers: { 'content-length': '10' } });
+  };
   await assert.rejects(download(`${cdn}/a.zip`, file, { fetcher }), /incomplete/);
   assert.ok(!fs.existsSync(file));
 });
