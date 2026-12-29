@@ -1,7 +1,8 @@
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Os } from './cfx.js';
+import { txDataConVar } from './server.js';
 
 export interface Proc {
   pid: number;
@@ -12,6 +13,14 @@ export interface Proc {
   ports: number[] | null;
   /** systemd service it runs in. */
   unit?: string;
+  /** Whether it is the main process of that service, and not just something the service started. */
+  unitMain?: boolean;
+  /** Linux: runs in a container, so its paths mean something else out here. */
+  container?: boolean;
+  /** Linux: device and inode of its program, which also works across containers. */
+  fileId?: string;
+  /** txAdmin's data folder, if the process was given one. */
+  txData?: string;
   parentName?: string;
   /** Windows: 0 means it has no desktop, so it runs as a service. */
   session?: number;
@@ -21,7 +30,7 @@ export interface Proc {
 
 export interface Found {
   procs: Proc[];
-  /** FXServer processes whose folder is not readable. They could belong to any server. */
+  /** FXServer processes whose folder is unknown, because of another user or a container. They could belong to any server. */
   hidden: number;
 }
 
@@ -56,12 +65,15 @@ $result=@(foreach($p in $list){
 ConvertTo-Json -InputObject $result -Compress -Depth 4`);
   if (code !== 0) throw new Error('Could not check which servers are running.');
   const list = JSON.parse(out.trim() || '[]') as (Proc & { exe: string | null })[];
+  for (const p of list) p.txData = txDataConVar(p.args ?? '');
   return { procs: list.filter((p) => p.exe), hidden: list.filter((p) => !p.exe).length };
 }
 
 async function onLinux(): Promise<Found> {
   const procs: Proc[] = [];
   const listening = listeningSockets();
+  const ownNamespace = link('/proc/self/ns/mnt');
+  let hidden = 0;
   for (const name of fs.readdirSync('/proc')) {
     if (!/^\d+$/.test(name)) continue;
     const dir = `/proc/${name}`;
@@ -75,12 +87,53 @@ async function onLinux(): Promise<Found> {
         parentName = fs.readFileSync(`/proc/${ppid}/comm`, 'utf8').trim();
       } catch {}
       const unit = fs.readFileSync(`${dir}/cgroup`, 'utf8').match(/\/system\.slice\/(?:.*\/)?([^/\n]+\.service)/)?.[1];
-      procs.push({ pid: Number(name), ppid, exe: args[0]!, args: args.join(' '), ports: portsOf(dir, listening), unit, parentName });
+      const pid = Number(name);
+      const namespace = link(`${dir}/ns/mnt`);
+      const container = namespace ? namespace !== ownNamespace : !fs.existsSync(args[0]!);
+      const fileId = idOf(`${dir}/root${args[0]}`) ?? (container ? undefined : idOf(args[0]!));
+      if (container && !fileId) hidden++;
+      procs.push({
+        pid, ppid, exe: args[0]!, args: args.join(' '), ports: portsOf(dir, listening), parentName, container, fileId,
+        unit, unitMain: !!unit && mainPid(unit) === pid, txData: container ? undefined : dataPathOf(dir, args.join(' ')),
+      });
     } catch {
       // The process ended while we were looking.
     }
   }
-  return { procs, hidden: 0 };
+  return { procs, hidden };
+}
+
+function link(file: string) {
+  try {
+    return fs.readlinkSync(file);
+  } catch {
+    return undefined; // belongs to another user
+  }
+}
+
+export function idOf(file: string) {
+  try {
+    const { dev, ino } = fs.statSync(file);
+    return `${dev}:${ino}`;
+  } catch {
+    return undefined;
+  }
+}
+
+function mainPid(unit: string) {
+  try {
+    return Number(execFileSync('systemctl', ['show', '-p', 'MainPID', '--value', '--', unit], { encoding: 'utf8' }));
+  } catch {
+    return 0;
+  }
+}
+
+function dataPathOf(dir: string, args: string) {
+  try {
+    const value = fs.readFileSync(`${dir}/environ`, 'utf8').split('\0').find((v) => v.startsWith('TXHOST_DATA_PATH='));
+    if (value) return value.slice('TXHOST_DATA_PATH='.length);
+  } catch {}
+  return txDataConVar(args);
 }
 
 function listeningSockets() {
@@ -122,7 +175,9 @@ export function belongingTo(artifacts: string, procs: Proc[], os: Os): Proc[] {
     real = fs.realpathSync.native(artifacts);
   } catch {}
   const prefixes = [artifacts, real].map((d) => same(d) + sep);
-  return procs.filter((p) => prefixes.some((prefix) => same(p.exe).startsWith(prefix)));
+  const id = os === 'linux' ? idOf(path.join(artifacts, 'alpine/opt/cfx-server/ld-musl-x86_64.so.1')) : undefined;
+  return procs.filter((p) =>
+    p.fileId && id ? p.fileId === id : !p.container && prefixes.some((prefix) => same(p.exe).startsWith(prefix)));
 }
 
 /** txAdmin starts the game server as its child. Only the outer ones have to be stopped and started. */

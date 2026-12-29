@@ -42,16 +42,18 @@ If the new build does not start, your old one comes back on its own. If somethin
 
 `txData`, resources, configs and anything else you put into the artifacts folder moves to the new build. Files that belong to the build itself, like `run.sh`, are replaced. If you changed one of those, your version is in the backup.
 
+The newest backup always stays. Older ones are deleted, but only if they contain nothing except the original build. The backup of a build that fx-pkg did not install is never deleted.
+
 ### When do I have to stop the server myself?
 
-If it runs in screen, tmux, pm2, Docker or as a Windows service, or if several servers share one artifacts folder. fx-pkg tells you when to stop and start it. It never kills a server without asking.
+If it runs in screen, tmux, pm2, a container or as a Windows service, or if several servers share one artifacts folder. fx-pkg tells you when to stop and start it. It never kills a server without asking.
 
 ## Good to know
 
 - FiveM and RedM use the same server files. The game is set in the txAdmin setup and in `server.cfg`.
 - FiveM for GTAV Enhanced uses different server files and is not supported yet.
 - On Linux the server folder cannot have spaces in its path, because the start script from Cfx.re does not work with them.
-- fx-pkg keeps its own files in `fx-pkg.json` and `.fx-pkg` next to your artifacts.
+- fx-pkg keeps its own files in a `.fx-pkg` folder next to your artifacts.
 
 ## Thanks
 

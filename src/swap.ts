@@ -1,31 +1,34 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { isBackupName, readJson, TOOL_DIR, txProfiles, writeJson, type Server } from './server.js';
+import type { Game } from './cfx.js';
+import {
+  isBackupName, readJson, readState, toolPath, txDataPath, txProfiles, writeJson, writeState, type Manifest, type Server,
+} from './server.js';
 
 /** Written before anything moves, so an interrupted update can always be undone. */
 export interface Journal {
-  artifacts: string; // folder names inside root
-  backup: string;
+  game: Game;
+  backup: string; // folder name inside root
   from: number | null;
   to: number;
   /** Things in the old artifacts folder that belong to the user. They move to the new one. */
   own: string[];
-  /** Libraries that neither build is known to ship. They stay in the backup, which is then never deleted. */
-  unknown: string[];
-  /** What the new build brought along. */
+  /** Top level names of the new build. */
   shipped: string[];
+  /** Everything in the new build. */
+  files: Manifest;
   /** Saved txAdmin files, relative to the txAdmin data folder. */
   saved: string[];
+  /** Relative to root when it lies inside, because it can move together with the artifacts. */
   txData: string;
 }
 
 const TX_FILES = ['config.json', 'data/playersDB.json'];
-const tool = (root: string, ...rest: string[]) => path.join(root, TOOL_DIR, ...rest);
-const journalFile = (root: string) => tool(root, 'journal.json');
-export const stagingDir = (root: string) => tool(root, 'staging');
-export const pendingJournal = (root: string) => readJson<Journal>(journalFile(root));
+const journalFile = (server: Server) => toolPath(server, 'journal.json');
+export const stagingDir = (server: Server) => toolPath(server, 'staging');
+export const pendingJournal = (server: Server) => readJson<Journal>(journalFile(server));
 
 const list = (dir: string) => {
   try {
@@ -35,6 +38,8 @@ const list = (dir: string) => {
   }
 };
 
+export class InUse extends Error {}
+
 /** Windows refuses to rename while a virus scanner or a closing process still holds a file. */
 export async function move(from: string, to: string) {
   for (let tries = 0; ; tries++) {
@@ -42,63 +47,89 @@ export async function move(from: string, to: string) {
       return fs.renameSync(from, to);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code ?? '';
-      if (!['EPERM', 'EBUSY', 'EACCES'].includes(code) || tries >= moveRetries) {
-        throw new Error(`Could not move ${from}. A file in there is probably still open in another program.`, { cause: error });
+      if (!['EPERM', 'EBUSY', 'EACCES'].includes(code)) {
+        throw new Error(`Could not move ${from} (${code || error}).`, { cause: error });
+      }
+      if (tries >= moveRetries) {
+        const reason = process.platform === 'win32' ? 'It is still open in another program.' : 'You are not allowed to.';
+        throw new InUse(`Could not move ${from}. ${reason}`, { cause: error });
       }
       await sleep(500);
     }
   }
 }
-let moveRetries = process.platform === 'win32' ? 20 : 0;
+let moveRetries = process.platform === 'win32' ? 10 : 0;
 export const setMoveRetries = (n: number) => { moveRetries = n; };
+
+// ---- what belongs to whom ------------------------------------------------------
+/** A running server writes these into its own build. */
+const GENERATED = /(^|\/)(server-monitor-token\.key|server-tls\.(crt|key)|(cache|crashes)\/.*)$/;
+
+export function manifestOf(dir: string): Manifest {
+  const files: Manifest = {};
+  const walk = (sub: string) => {
+    for (const entry of fs.readdirSync(path.join(dir, sub), { withFileTypes: true })) {
+      const name = sub ? `${sub}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) walk(name);
+      else {
+        const { size, mtimeMs } = fs.lstatSync(path.join(dir, name));
+        files[name] = [size, Math.floor(mtimeMs / 1000)];
+      }
+    }
+  };
+  walk('');
+  return files;
+}
+
+/** Files in a build that the user added or changed. Whole folders of the user are not looked into. */
+export function changedFiles(dir: string, files: Manifest): string[] {
+  const now = manifestOf(dir);
+  return Object.keys(now).filter((name) => {
+    const before = files[name];
+    return !GENERATED.test(name) && (!before || before[0] !== now[name]![0] || before[1] !== now[name]![1]);
+  });
+}
+
+export const topLevel = (files: Manifest) => [...new Set(Object.keys(files).map((name) => name.split('/')[0]!))];
 
 const isLibrary = (name: string) => /\.(dll|exe|pdb|so)$/i.test(name);
 
 /**
  * Finds what belongs to the user. For servers that fx-pkg did not install, nobody knows what the old
- * build shipped. Its leftover libraries must not end up in the new build, so those are set aside.
+ * build shipped. Its leftover libraries must not end up in the new build, so those stay behind.
  */
 export function sortFiles(oldNames: string[], shippedBefore: string[], shippedNow: string[]) {
   const shipped = new Set([...shippedBefore, ...shippedNow].map((n) => n.toLowerCase()));
   const rest = oldNames.filter((n) => !shipped.has(n.toLowerCase()));
   const unsure = (n: string) => !shippedBefore.length && isLibrary(n);
-  return { own: rest.filter((n) => !unsure(n)), unknown: rest.filter(unsure) };
+  return { own: rest.filter((n) => !unsure(n)), left: rest.filter(unsure) };
 }
 
-export function hashTopLevel(dir: string): Record<string, string> {
-  const hashes: Record<string, string> = {};
-  for (const name of list(dir)) {
-    const file = path.join(dir, name);
-    const stat = fs.lstatSync(file);
-    if (!stat.isFile() || stat.size > 1_000_000 || isLibrary(name)) continue;
-    hashes[name] = createHash('sha256').update(fs.readFileSync(file)).digest('hex');
-  }
-  return hashes;
-}
-
+// ---- swap ------------------------------------------------------------------------
 /** Puts the unpacked build in place. onStep exists for the tests, which crash it at every step. */
 export async function swap(
   server: Server,
-  opts: { from: number | null; to: number; shippedBefore: string[]; onStep?: (step: string) => void },
+  opts: { game: Game; from: number | null; to: number; before: Manifest | null; onStep?: (step: string) => void },
 ): Promise<Journal> {
   const { root } = server;
   const step = opts.onStep ?? (() => {});
-  const artifacts = path.basename(server.artifacts);
-  const staging = stagingDir(root);
+  const staging = stagingDir(server);
   const shipped = list(staging);
-  const base = `${artifacts}.backup-${opts.from ?? 'unknown'}`;
+  const base = `${path.basename(server.artifacts)}.backup-${opts.from ?? 'unknown'}`;
   let backup = base;
   for (let n = 2; fs.existsSync(path.join(root, backup)); n++) backup = `${base}-${n}`;
 
+  const inside = path.relative(root, txDataPath(server));
   const journal: Journal = {
-    artifacts, backup, from: opts.from, to: opts.to, shipped, saved: [], txData: txLocation(server),
-    ...sortFiles(list(server.artifacts), opts.shippedBefore, shipped),
+    game: opts.game, backup, from: opts.from, to: opts.to, shipped, files: manifestOf(staging), saved: [],
+    txData: inside.startsWith('..') ? txDataPath(server) : inside,
+    own: sortFiles(list(server.artifacts), topLevel(opts.before ?? {}), shipped).own,
   };
-  writeJson(journalFile(root), journal);
+  writeJson(journalFile(server), journal);
   step('journal');
 
   journal.saved = saveTxFiles(server);
-  writeJson(journalFile(root), journal);
+  writeJson(journalFile(server), journal);
   step('saved txAdmin files');
 
   await move(server.artifacts, path.join(root, backup));
@@ -112,15 +143,9 @@ export async function swap(
   return journal;
 }
 
-/** txData can sit inside the artifacts folder, so its place is stored relative to root. */
-const txLocation = (server: Server) => {
-  const profile = txProfiles(server)[0];
-  return profile ? path.relative(server.root, path.dirname(profile)) : '';
-};
-
 /** A newer txAdmin may convert these files, and then an older one refuses to start. */
 function saveTxFiles(server: Server): string[] {
-  const target = tool(server.root, 'txdata');
+  const target = toolPath(server, 'txdata');
   fs.rmSync(target, { recursive: true, force: true });
   return txProfiles(server).flatMap((profile) =>
     TX_FILES.flatMap((file) => {
@@ -142,11 +167,10 @@ export interface RollbackResult {
 
 /** Brings the old build back. Works from any point an update can stop at, and can be repeated. */
 export async function rollback(server: Server, opts: { onStep?: (step: string) => void } = {}): Promise<RollbackResult> {
-  const { root } = server;
+  const { root, artifacts } = server;
   const step = opts.onStep ?? (() => {});
-  const journal = pendingJournal(root);
+  const journal = pendingJournal(server);
   if (!journal) throw new Error('There is no update to undo.');
-  const artifacts = path.join(root, journal.artifacts);
   const backup = path.join(root, journal.backup);
   let kept: string | undefined;
 
@@ -159,7 +183,7 @@ export async function rollback(server: Server, opts: { onStep?: (step: string) =
         await move(path.join(artifacts, name), path.join(backup, name));
         step(`moved back ${name}`);
       }
-      const failed = tool(root, `failed-${journal.to}-${Date.now()}`);
+      const failed = toolPath(server, `failed-${journal.to}-${Date.now()}`);
       await move(artifacts, failed);
       step('new build moved away');
       if (list(failed).some((n) => !shipped.has(n))) kept = failed;
@@ -171,8 +195,8 @@ export async function rollback(server: Server, opts: { onStep?: (step: string) =
 
   const restoredTxFiles: string[] = [];
   for (const name of journal.saved) {
-    const current = path.join(root, journal.txData, name);
-    const saved = tool(root, 'txdata', name);
+    const current = path.join(path.resolve(root, journal.txData), name);
+    const saved = toolPath(server, 'txdata', name);
     if (!fs.existsSync(saved) || versionOf(current) <= versionOf(saved)) continue;
     // Copy next to it first, so there is never half a file. The converted one stays for safety.
     fs.copyFileSync(saved, `${current}.tmp`);
@@ -181,7 +205,7 @@ export async function rollback(server: Server, opts: { onStep?: (step: string) =
     restoredTxFiles.push(name);
   }
   step('txAdmin files checked');
-  finish(root);
+  finish(server);
   return { kept, restoredTxFiles };
 }
 
@@ -190,59 +214,76 @@ const versionOf = (file: string) => {
   return typeof version === 'number' ? version : 0;
 };
 
-interface KnownBackup { dir: string; files: string[] }
+// ---- after a good update -----------------------------------------------------------
+/** files is null when fx-pkg does not know what the build shipped. Such a backup is never deleted. */
+interface KnownBackup { dir: string; files: Manifest | null }
 
-/** The update worked. Keeps the newest backup and removes older ones that hold nothing of the user. */
-export function commit(server: Server) {
+/**
+ * The update worked. Saves the new state, keeps the newest backup and deletes older ones, as long as
+ * they hold nothing but the original build. Returns the backups that stay because of the user's files.
+ */
+export function commit(server: Server, started: { pid?: number } = {}): string[] {
   const { root } = server;
-  const journal = pendingJournal(root);
-  if (!journal) return;
-  const file = tool(root, 'backups.json');
+  const journal = pendingJournal(server);
+  if (!journal) return [];
+  const before = readState(server);
+  const file = toolPath(server, 'backups.json');
   const known = readJson<KnownBackup[]>(file) ?? [];
-  const current: KnownBackup = { dir: journal.backup, files: list(path.join(root, journal.backup)).filter((n) => !journal.unknown.includes(n)) };
-  const keep = [current];
+  if (!known.some((b) => b.dir === journal.backup)) {
+    known.push({ dir: journal.backup, files: before && before.build === journal.from ? before.files : null });
+    writeJson(file, known);
+  }
+
+  const keep: KnownBackup[] = [];
+  const keptForUser: string[] = [];
   for (const old of known) {
-    if (old.dir === current.dir || !isBackupName(old.dir) || path.basename(old.dir) !== old.dir) continue;
     const dir = path.join(root, old.dir);
-    if (!fs.existsSync(dir)) continue;
-    const files = new Set(old.files);
-    if (list(dir).every((n) => files.has(n))) {
-      try {
-        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
-        continue;
-      } catch {}
+    if (!isBackupName(old.dir) || path.basename(old.dir) !== old.dir || !fs.existsSync(dir)) continue;
+    if (old.dir !== journal.backup) {
+      if (old.files && !changedFiles(dir, old.files).length) {
+        try {
+          fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+          continue;
+        } catch {}
+      }
+      keptForUser.push(old.dir);
     }
     keep.push(old);
   }
+  writeState(server, {
+    version: 1, game: journal.game, build: journal.to, files: journal.files, service: before?.service, pid: started.pid,
+  });
   writeJson(file, keep);
-  finish(root);
+  finish(server);
+  return keptForUser;
 }
 
-function finish(root: string) {
-  fs.rmSync(journalFile(root), { force: true });
-  fs.rmSync(stagingDir(root), { recursive: true, force: true, maxRetries: 5 });
+function finish(server: Server) {
+  fs.rmSync(journalFile(server), { force: true });
+  fs.rmSync(stagingDir(server), { recursive: true, force: true, maxRetries: 5 });
 }
+
+// ---- lock --------------------------------------------------------------------------
+const bootTime = () => Date.now() / 1000 - os.uptime();
 
 /** Keeps two runs of fx-pkg from working on the same server. */
-export function lock(root: string): () => void {
-  fs.mkdirSync(tool(root), { recursive: true });
-  const file = tool(root, 'lock');
-  for (let tries = 0; tries < 2; tries++) {
-    try {
-      fs.writeFileSync(file, String(process.pid), { flag: 'wx' });
-      return () => fs.rmSync(file, { force: true });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      const pid = Number(fs.readFileSync(file, 'utf8'));
-      let alive = false;
-      try {
-        alive = pid > 0 && process.kill(pid, 0);
-      } catch (e) {
-        alive = (e as NodeJS.ErrnoException).code === 'EPERM';
-      }
-      if (alive) throw new Error('fx-pkg is already working on this server.');
-      fs.rmSync(file, { force: true });
-    }
+export function lock(server: Server): () => void {
+  fs.mkdirSync(toolPath(server), { recursive: true });
+  const file = toolPath(server, 'lock');
+  const held = readJson<{ pid: number; boot: number }>(file);
+  if (held && Math.abs(held.boot - bootTime()) < 60 && processExists(held.pid)) {
+    throw new Error(`fx-pkg is already working on this server. If that is wrong, delete ${file}`);
   }
-  throw new Error('fx-pkg is already working on this server.');
+  // After a restart the number may belong to any other program, so an older lock means nothing.
+  fs.rmSync(file, { force: true });
+  fs.writeFileSync(file, JSON.stringify({ pid: process.pid, boot: bootTime() }), { flag: 'wx' });
+  return () => fs.rmSync(file, { force: true });
 }
+
+const processExists = (pid: number) => {
+  try {
+    return process.kill(pid, 0);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+};

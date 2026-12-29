@@ -1,9 +1,9 @@
 import * as p from '@clack/prompts';
 import fs from 'node:fs';
 import path from 'node:path';
-import { brokenReason, buildsBehind, type Build, type Catalog, type Os } from './cfx.js';
+import { brokenReason, buildsBehind, type Build, type Catalog } from './cfx.js';
 import { download, unpack } from './download.js';
-import { readBuild, TOOL_DIR } from './server.js';
+import { readBuild, toolPath, type Server } from './server.js';
 import { stagingDir } from './swap.js';
 import { ask, BACK, bar, dim, onInterrupt, SKIP, task, yellow, type Step } from './ui.js';
 
@@ -71,12 +71,12 @@ export class Cancelled extends Error {}
 const NEEDED_BYTES = 800 * 1024 * 1024;
 
 /** Downloads and unpacks into the staging folder. The server itself is not touched yet. */
-export async function fetchBuild(root: string, build: Build, os: Os) {
-  const { bavail, bsize } = fs.statfsSync(root);
+export async function fetchBuild(server: Server, build: Build) {
+  const { bavail, bsize } = fs.statfsSync(server.root);
   if (bavail * bsize < NEEDED_BYTES) throw new Error('There is not enough free disk space. fx-pkg needs about 800 MB.');
 
-  const staging = stagingDir(root);
-  const archive = path.join(root, TOOL_DIR, path.basename(new URL(build.url).pathname));
+  const staging = stagingDir(server);
+  const archive = toolPath(server, path.basename(new URL(build.url).pathname));
   fs.rmSync(staging, { recursive: true, force: true });
   fs.mkdirSync(path.dirname(archive), { recursive: true });
 
@@ -100,8 +100,8 @@ export async function fetchBuild(root: string, build: Build, os: Os) {
         () => `Downloaded build ${build.id} ${dim(`(${mb(size)} MB)`)}`,
       );
       await task('Unpacking', async () => {
-        await unpack(archive, staging, os, abort.signal);
-        const found = readBuild(staging, os);
+        await unpack(archive, staging, server.os, abort.signal);
+        const found = readBuild(staging, server.os);
         if (found !== build.id) throw new Error(`The download is not build ${build.id}${found ? ` but ${found}` : ''}. Nothing was changed.`);
       }, 'Unpacked');
     });

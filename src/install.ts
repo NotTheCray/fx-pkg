@@ -10,10 +10,10 @@ import { firewallCommands, GAME_PORTS, openPorts, TXADMIN_PORTS } from './firewa
 import { logFile, startScriptName, startServer, waitUntilUp, writeStartScript, type StartMethod } from './launch.js';
 import { allServerProcesses, outermost } from './processes.js';
 import {
-  currentOs, expandPath, findServer, readState, rememberServer, TOOL_DIR, writeState, type Server,
+  currentOs, expandPath, readState, rememberServer, serversIn, TOOL_DIR, writeState, type Server,
 } from './server.js';
 import { findPin, hasSystemd, installService, isRoot, serviceLog } from './service.js';
-import { hashTopLevel, move, stagingDir } from './swap.js';
+import { manifestOf, move, stagingDir } from './swap.js';
 import { ask, BACK, bold, cyan, decide, dim, flow, green, onInterrupt, quit, SKIP, task } from './ui.js';
 
 export async function install(preset?: Game): Promise<typeof BACK | void> {
@@ -98,12 +98,10 @@ export async function install(preset?: Game): Promise<typeof BACK | void> {
   const server: Server = { root, artifacts: path.join(root, 'artifacts'), os: system };
   const undo = createFolder(root);
   try {
-    await fetchBuild(root, a.build!, system);
-    await move(stagingDir(root), server.artifacts);
+    await fetchBuild(server, a.build!);
+    await move(stagingDir(server), server.artifacts);
     writeStartScript(server, game);
-    writeState(root, {
-      version: 1, game, build: a.build!.id, files: fs.readdirSync(server.artifacts), hashes: hashTopLevel(server.artifacts),
-    });
+    writeState(server, { version: 1, game, build: a.build!.id, files: manifestOf(server.artifacts) });
   } catch (error) {
     undo();
     if (error instanceof Cancelled) quit();
@@ -112,8 +110,10 @@ export async function install(preset?: Game): Promise<typeof BACK | void> {
   p.log.success(`Created ${startScriptName(system)} ${dim(`(${GAME_NAMES[game]})`)}`);
   rememberServer(server.artifacts);
 
-  if (system === 'windows' && a.ports.length) await firewallStep(root, a.ports);
-  if (system === 'linux' && hasSystemd() && a.autostart) await autostartStep(root);
+  await onInterrupt(() => quit(`Stopped. The server is installed in ${root}`), async () => {
+    if (system === 'windows' && a.ports.length) await firewallStep(root, a.ports);
+    if (system === 'linux' && hasSystemd() && a.autostart) await autostartStep(server);
+  });
 
   if (await decide(p.confirm, { message: 'Do you want to start it now?' }, false)) await firstStart(server, game);
   else p.log.info(`Start it later with ${cyan(startHint(server))}`);
@@ -155,7 +155,7 @@ export function checkTarget(input: string, system: Os): string | undefined {
     if (fs.existsSync(dir)) {
       if (!fs.statSync(dir).isDirectory()) return 'This is a file, not a folder.';
       if (fs.readdirSync(dir).length) {
-        return isServer(dir, system)
+        return serversIn(dir, system).length
           ? 'There is already a server in this folder. Use "fx-pkg update" instead.'
           : 'This folder is not empty. Pick a new or an empty one.';
       }
@@ -167,19 +167,11 @@ export function checkTarget(input: string, system: Os): string | undefined {
   if (!canWrite(dir)) return 'You are not allowed to write here. Pick another folder.';
 }
 
-function isServer(dir: string, system: Os) {
-  try {
-    return !!findServer(dir, system);
-  } catch {
-    return true; // several of them
-  }
-}
-
 /** Returns a function that removes exactly what the install created. */
 function createFolder(root: string) {
   const first = fs.mkdirSync(root, { recursive: true });
   return () => {
-    for (const name of [TOOL_DIR, 'artifacts', 'start.cmd', 'start.sh', 'fx-pkg.json']) {
+    for (const name of [TOOL_DIR, 'artifacts', 'start.cmd', 'start.sh']) {
       fs.rmSync(path.join(root, name), { recursive: true, force: true, maxRetries: 5 });
     }
     if (!first) return;
@@ -207,11 +199,11 @@ async function firewallStep(root: string, picked: string[]) {
   if (!ok) p.log.warn(`You can open the ports later in a terminal that runs as administrator:\n${firewallCommands(name, ports).join('\n')}`);
 }
 
-async function autostartStep(root: string) {
+async function autostartStep(server: Server) {
   try {
     p.log.step(isRoot() ? 'Creating the systemd service' : 'Creating the systemd service, sudo may ask for your password');
-    const service = await installService(root);
-    writeState(root, { ...readState(root)!, service });
+    const service = await installService(server.root);
+    writeState(server, { ...readState(server)!, service });
     p.log.success(`Autostart is on ${dim(`(${service})`)}`);
   } catch (error) {
     p.log.warn(`Autostart is off. ${(error as Error).message}`);
@@ -219,7 +211,7 @@ async function autostartStep(root: string) {
 }
 
 const startHint = (server: Server) => {
-  const service = readState(server.root)?.service;
+  const service = readState(server)?.service;
   return service ? `sudo systemctl start ${service}` : path.join(server.root, startScriptName(server.os));
 };
 
@@ -231,7 +223,7 @@ async function firstStart(server: Server, game: Game) {
     p.log.info(`Start it later with ${cyan(startHint(server))}`);
     return;
   }
-  const service = readState(server.root)?.service;
+  const service = readState(server)?.service;
   const method: StartMethod = service
     ? { kind: 'service', unit: service }
     : { kind: 'script', file: path.join(server.root, startScriptName(server.os)) };
@@ -239,7 +231,7 @@ async function firstStart(server: Server, game: Game) {
   const health = await onInterrupt(() => {}, async () => {
     const start = async () => {
       const pid = await startServer(server, method);
-      if (pid) writeState(server.root, { ...readState(server.root)!, pid });
+      if (pid) writeState(server, { ...readState(server)!, pid });
     };
     if (service) await start(); // sudo may need the terminal
     return task(`Starting ${GAME_NAMES[game]} server`, async () => {

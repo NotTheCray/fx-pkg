@@ -4,7 +4,7 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Game, Os } from './cfx.js';
 import { allServerProcesses, belongingTo, isAlive, outermost, runPowerShell, type Found, type Proc } from './processes.js';
-import { startScripts, type Server, type State } from './server.js';
+import { startScripts, toolPath, type Server, type State } from './server.js';
 import { serviceCommand } from './service.js';
 
 // ---- start script --------------------------------------------------------------
@@ -53,14 +53,18 @@ export function stopMethod(procs: Proc[], os: Os, ownPid?: number): StopMethod {
   const outer = outermost(procs);
   const first = outer[0];
   if (!first) return { kind: 'none' };
-  if (first.unit && outer.every((p) => p.unit === first.unit)) return { kind: 'service', unit: first.unit };
   if (outer.length > 1) return { kind: 'manual', reason: `${outer.length} servers are running from this folder` };
   if (os === 'windows') {
     if (first.session === 0) return { kind: 'manual', reason: 'it runs as a Windows service' };
     if (MANAGERS.test(first.parentName ?? '')) return { kind: 'manual', reason: `it is managed by ${first.parentName}` };
     return { kind: 'console', proc: first };
   }
+  if (first.container) return { kind: 'manual', reason: 'it runs in a container' };
+  // Many things run inside some service, for example everything pm2 or cron starts. Stopping that
+  // service would take the others down too, so it has to be the server's very own.
+  if (first.unit && first.unitMain) return { kind: 'service', unit: first.unit };
   if (ownPid === first.pid) return { kind: 'background', proc: first };
+  if (first.unit) return { kind: 'manual', reason: `it is managed by ${first.unit}` };
   return { kind: 'manual', reason: `it was started from ${first.parentName ?? 'another program'}` };
 }
 
@@ -128,26 +132,48 @@ export type StartMethod =
   | { kind: 'command'; exe: string; args: string }
   | { kind: 'manual' };
 
-/** Every way that fits. More than one means the user has to pick. */
+const OWN_SCRIPT = 'Created by fx-pkg';
+
+/**
+ * How to start this server again. Only one way comes back when it is certain: a service or the script
+ * that fx-pkg wrote. Other scripts just look like start scripts, so the user has to pick.
+ */
 export function startMethods(server: Server, stopped: StopMethod, state: State | null): StartMethod[] {
   if (stopped.kind === 'service') return [stopped];
   if (stopped.kind === 'manual') return [{ kind: 'manual' }];
   if (stopped.kind === 'none' && state?.service) return [{ kind: 'service', unit: state.service }];
 
+  const windows = server.os === 'windows';
+  const read = (file: string) => fs.readFileSync(file, 'utf8');
   const own = path.join(server.root, startScriptName(server.os));
-  const starts = server.os === 'windows' ? /FXServer\.exe/i : /run\.sh|cfx-server\/FXServer/;
-  const scripts = startScripts(server).filter((f) => path.basename(f) !== 'run.sh' && starts.test(fs.readFileSync(f, 'utf8')));
-  if (scripts.includes(own) && state) return [{ kind: 'script', file: own }];
-  if (scripts.length) return scripts.map((file) => ({ kind: 'script', file }));
+  if (state && fs.existsSync(own) && read(own).includes(OWN_SCRIPT)) return [{ kind: 'script', file: own }];
 
-  if (server.os === 'linux') return [{ kind: 'script', file: path.join(server.artifacts, 'run.sh') }];
-  const exe = path.join(server.artifacts, 'FXServer.exe');
-  const args = stopped.kind === 'console' ? stopped.proc.args.replace(/^\s*("[^"]*"|\S+)\s*/, '') : '';
-  // These characters would mean something else to cmd.
-  return /[&|<>^%]/.test(args) ? [{ kind: 'manual' }] : [{ kind: 'command', exe, args }];
+  const starts = windows ? /FXServer\.exe/i : /run\.sh|cfx-server\/FXServer/;
+  const stops = /taskkill|Stop-Process|\bp?kill(all)?\b/i;
+  const run = path.join(server.artifacts, 'run.sh');
+  const options: StartMethod[] = startScripts(server)
+    .filter((f) => f !== run && starts.test(read(f)) && !stops.test(read(f)) && !/[&^()<>|%!"]/.test(path.basename(f)))
+    .map((file) => ({ kind: 'script', file }));
+
+  if (windows) {
+    const args = stopped.kind === 'console' ? stopped.proc.args.replace(/^\s*("[^"]*"|\S+)\s*/, '') : '';
+    // +exec takes a path relative to a folder we do not know, and the others mean something to cmd.
+    if (!/\+exec|[&|<>^%]/.test(args)) {
+      options.push({ kind: 'command', exe: path.join(server.artifacts, 'FXServer.exe'), args });
+    }
+  } else {
+    options.push({ kind: 'script', file: run });
+  }
+  return [...options, { kind: 'manual' }];
 }
 
-export const logFile = (server: Server) => path.join(server.root, 'fx-pkg-server.log');
+export function startLabel(server: Server, method: StartMethod) {
+  if (method.kind === 'script') return path.relative(server.root, method.file);
+  if (method.kind === 'command') return `${path.relative(server.root, method.exe)} ${method.args}`.trim();
+  return method.kind === 'service' ? method.unit : 'I start it myself';
+}
+
+export const logFile = (server: Server) => toolPath(server, 'server.log');
 
 /** Returns the process id when fx-pkg started the server itself in the background. */
 export async function startServer(server: Server, method: StartMethod): Promise<number | undefined> {
@@ -155,7 +181,8 @@ export async function startServer(server: Server, method: StartMethod): Promise<
   if (method.kind !== 'script' && method.kind !== 'command') return;
 
   if (server.os === 'windows') {
-    const what = method.kind === 'script' ? `cmd.exe /d /c ""${method.file}""` : `"${method.exe}" ${method.args}`;
+    // Only the file name goes to the second cmd, because characters like & in the path would break it.
+    const what = method.kind === 'script' ? `cmd.exe /d /c ".\\${path.basename(method.file)}"` : `"${method.exe}" ${method.args}`;
     const cwd = method.kind === 'script' ? path.dirname(method.file) : server.root;
     // "start" gives the server its own window, so it keeps running when this one closes.
     const child = spawn(process.env.ComSpec ?? 'cmd.exe', ['/d', '/s', '/c', `"start "FXServer" /D "${cwd}" ${what}"`], {
@@ -165,12 +192,14 @@ export async function startServer(server: Server, method: StartMethod): Promise<
     return;
   }
   if (method.kind !== 'script') return;
+  fs.mkdirSync(toolPath(server), { recursive: true });
   const log = fs.openSync(logFile(server), 'w');
-  const child = spawn(method.file, [], { cwd: path.dirname(method.file), detached: true, stdio: ['ignore', log, log] });
+  // Through bash, because scripts that people start with "bash start.sh" may not be executable.
+  const child = spawn('bash', [method.file], { cwd: path.dirname(method.file), detached: true, stdio: ['ignore', log, log] });
   await new Promise<void>((resolve, reject) => child.once('error', reject).once('spawn', resolve));
   child.unref();
   fs.closeSync(log);
-  return child.pid; // both scripts use exec, so this stays the id of the server
+  return child.pid;
 }
 
 // ---- did it come up ------------------------------------------------------------

@@ -51,10 +51,20 @@ export function openTerminal() {
     }
     return write(chunk, ...rest);
   }) as typeof process.stdout.write;
+  // A closed window or lost SSH session. Work that is underway finishes, but nobody can answer questions.
+  process.stdout.on('error', () => {});
+  process.stdin.on('error', closed).on('end', closed);
   listen();
 }
 
+let terminalClosed = false;
+function closed() {
+  terminalClosed = true;
+  if (asking) process.exit(1);
+}
+
 function listen() {
+  if (terminalClosed) return;
   process.stdin.setRawMode(true);
   process.stdin.on('data', onData);
   process.stdin.resume();
@@ -65,9 +75,13 @@ export async function withTerminal<T>(fn: () => Promise<T>): Promise<T> {
   process.stdin.off('data', onData);
   process.stdin.setRawMode(false);
   process.stdin.pause();
+  // Ctrl+C is a real signal now. It is meant for the other program and must not end this one.
+  const ignore = () => {};
+  process.on('SIGINT', ignore);
   try {
     return await fn();
   } finally {
+    process.off('SIGINT', ignore);
     listen();
   }
 }
@@ -92,6 +106,7 @@ export function quit(message = 'Cancelled. Nothing was changed.'): never {
 type Prompt<O, T> = (opts: O) => Promise<T | symbol>;
 
 async function prompt<O extends object, T>(kind: Prompt<O, T>, opts: O): Promise<T | symbol> {
+  if (terminalClosed) process.exit(1);
   asking = true;
   try {
     // Assigning instead of spreading keeps the live message getter from ask().
