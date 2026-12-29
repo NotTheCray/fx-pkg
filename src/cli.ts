@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import { styleText } from 'node:util';
 import type { Game } from './cfx.js';
 import { install } from './install.js';
+import { rollbackCommand } from './rollback.js';
 import { update } from './update.js';
 import { ask, BACK, bold, dim, flow, openTerminal, quit } from './ui.js';
 
@@ -13,6 +14,7 @@ const HELP = `
   fx-pkg                       show the menu
   fx-pkg install [fivem|redm]  install a new server
   fx-pkg update                update a server
+  fx-pkg rollback              go back to the previous build
 
   -h, --help                   show this help
   -v, --version                show the version
@@ -40,13 +42,13 @@ const valid =
   !rest.length &&
   (command === undefined ||
     (command === 'install' && (game === undefined || game === 'fivem' || game === 'redm')) ||
-    (command === 'update' && game === undefined));
+    ((command === 'update' || command === 'rollback') && game === undefined));
 if (!valid) fail(`Unknown command: ${args.join(' ')}\n${HELP}`);
 if (process.platform !== 'win32' && process.platform !== 'linux') fail('FXServer only runs on Windows and Linux.');
 if (process.platform === 'linux' && process.arch !== 'x64') fail('FXServer needs a 64-bit Intel or AMD machine.');
 if (!process.stdin.isTTY || !process.stdout.isTTY) fail('fx-pkg asks questions, so it needs an interactive terminal.');
 
-const commands = { install: () => install(game as Game | undefined), update };
+const commands = { install: () => install(game as Game | undefined), update, rollback: rollbackCommand };
 
 openTerminal();
 console.log();
@@ -65,6 +67,7 @@ try {
           options: [
             { value: 'install', label: 'Install a new server' },
             { value: 'update', label: 'Update a server' },
+            { value: 'rollback', label: 'Go back to the previous build' },
           ],
         });
         if (pick === BACK) quit();

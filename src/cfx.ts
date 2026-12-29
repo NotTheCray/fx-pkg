@@ -48,7 +48,7 @@ export async function loadCatalog(os: Os, opts: { sevenZip: boolean; fetcher?: F
   const [versions, page, broken] = await Promise.allSettled([
     getText(fetcher, VERSIONS(os)).then(parseVersions),
     getText(fetcher, DOWNLOAD_PAGE).then((html) => parseDownloadPage(html, os)),
-    getText(fetcher, BROKEN_LIST).then(parseBroken),
+    loadBroken(fetcher),
   ]);
   if (versions.status === 'rejected') {
     throw new Error(`Could not load the list of builds from Cfx.re (${message(versions.reason)}). Try again later.`);
@@ -73,6 +73,8 @@ export async function loadCatalog(os: Os, opts: { sevenZip: boolean; fetcher?: F
     notes,
   };
 }
+
+export const loadBroken = (fetcher: Fetch = fetch) => getText(fetcher, BROKEN_LIST).then(parseBroken);
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
