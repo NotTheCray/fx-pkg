@@ -1,6 +1,6 @@
 {
   "name": "fx-pkg",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Install and update FiveM and RedM servers with one command, on Windows and Linux.",
   "keywords": [
     "fivem",
